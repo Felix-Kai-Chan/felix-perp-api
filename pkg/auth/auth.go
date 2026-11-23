@@ -12,14 +12,15 @@ import (
 	"strings"
 	"time"
 
+	"felix-perp-engine/pkg/signing"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
-	"felix-perp-engine/pkg/signing"
 )
 
 // SignedOrder 是用户签名所覆盖的完整 EIP-712 订单，字段顺序/类型与合约一致：
 // Order(address maker,address taker,address baseToken,address quoteToken,
-//       bool isLong,uint256 price,uint256 qty,uint256 nonce,uint256 expiry,uint256 feeRate)
+//
+//	bool isLong,uint256 price,uint256 qty,uint256 nonce,uint256 expiry,uint256 feeRate)
 type SignedOrder struct {
 	Maker      common.Address
 	Taker      common.Address

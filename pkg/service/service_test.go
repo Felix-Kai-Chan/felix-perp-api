@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"felix-perp-engine/pkg/signing"
 	"github.com/chantrumps/felix-perp-api/pkg/auth"
 	"github.com/chantrumps/felix-perp-api/pkg/margin"
 	"github.com/chantrumps/felix-perp-api/pkg/types"
@@ -19,7 +20,6 @@ import (
 	"github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/store"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
-	"felix-perp-engine/pkg/signing"
 )
 
 type testEnv struct {
@@ -96,7 +96,7 @@ func setupEnv(t *testing.T) *testEnv {
 
 	return &testEnv{
 		svc: svc, mgr: mgr, ob: ob, st: st,
-		closer: func() { mgr.Close(); st.Close() },
+		closer:  func() { mgr.Close(); st.Close() },
 		chainID: chainID, dexAddr: dexAddr,
 		baseToken:  common.HexToAddress("0xcccccccccccccccccccccccccccccccccccccccc"),
 		quoteToken: common.HexToAddress("0xdddddddddddddddddddddddddddddddddddddddd"),

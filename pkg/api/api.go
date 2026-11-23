@@ -35,11 +35,11 @@ func fromOnChain(i *big.Int) float64 {
 // Server HTTP API。所有写操作（下单/撤单）统一进入 Service；读操作（深度/保证金）
 // 直接查 orderbook 与 margin manager。
 type Server struct {
-	svc   *service.Service
-	ob    *book.Orderbook
-	mgr   *margin.Manager
-	st    *store.Store
-	mux   *http.ServeMux
+	svc *service.Service
+	ob  *book.Orderbook
+	mgr *margin.Manager
+	st  *store.Store
+	mux *http.ServeMux
 }
 
 func New(svc *service.Service) *Server {

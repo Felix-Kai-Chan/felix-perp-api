@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
+	"felix-perp-engine/pkg/signing"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
-	"felix-perp-engine/pkg/signing"
 )
 
 // newTestSignedOrder builds a fully-signed SignedOrder using a fresh ephemeral

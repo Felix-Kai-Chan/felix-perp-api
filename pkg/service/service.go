@@ -1,16 +1,17 @@
 // Package service 统一编排订单处理流程（Stage 1A-3）。
 //
 // 流程：
-//   MetaMask Order + Signature
-//   → EIP-712 验签（auth）
-//   → 用户身份确认（recovered == Maker）
-//   → 订单参数及有效期检查
-//   → 保证金检查（Available >= 所需保证金）
-//   → 保证金预冻结（Reserve：Available → Order Reserved，幂等）
-//   → 订单持久化 + Matcher 撮合（book + PG fills，各自事务）
-//   → 成交结果处理（同一 PG 事务内把成交部分 Order Reserved → Position Reserved，通过 store.FillMarginHook）
-//   → 仓位及保证金更新（store 内完成）
-//   → 更新订单状态
+//
+//	MetaMask Order + Signature
+//	→ EIP-712 验签（auth）
+//	→ 用户身份确认（recovered == Maker）
+//	→ 订单参数及有效期检查
+//	→ 保证金检查（Available >= 所需保证金）
+//	→ 保证金预冻结（Reserve：Available → Order Reserved，幂等）
+//	→ 订单持久化 + Matcher 撮合（book + PG fills，各自事务）
+//	→ 成交结果处理（同一 PG 事务内把成交部分 Order Reserved → Position Reserved，通过 store.FillMarginHook）
+//	→ 仓位及保证金更新（store 内完成）
+//	→ 更新订单状态
 //
 // Handler 只负责请求/响应；业务逻辑全部进入 Service。
 package service
@@ -49,13 +50,13 @@ var (
 
 // Service 统一订单处理编排。
 type Service struct {
-	verifier  *auth.Verifier
-	margin    *margin.Manager
-	ob        *book.Orderbook
-	matcher   *matcher.Matcher
-	store     *store.Store
-	chainID   *big.Int
-	dexAddr   common.Address
+	verifier *auth.Verifier
+	margin   *margin.Manager
+	ob       *book.Orderbook
+	matcher  *matcher.Matcher
+	store    *store.Store
+	chainID  *big.Int
+	dexAddr  common.Address
 }
 
 // NewService 构造服务，并把 margin 释放钩子注入 store，使「成交落库+保证金释放」在同一 PG 事务内。
@@ -69,13 +70,13 @@ func NewService(
 	dexAddr common.Address,
 ) *Service {
 	s := &Service{
-		verifier:  verifier,
-		margin:    mgr,
-		ob:        ob,
-		matcher:   m,
-		store:     st,
-		chainID:   chainID,
-		dexAddr:   dexAddr,
+		verifier: verifier,
+		margin:   mgr,
+		ob:       ob,
+		matcher:  m,
+		store:    st,
+		chainID:  chainID,
+		dexAddr:  dexAddr,
 	}
 	// 注入 margin 钩子：store 在落库 FILL 的同一事务内释放保证金。
 	st.SetFillMarginHook(mgr)
