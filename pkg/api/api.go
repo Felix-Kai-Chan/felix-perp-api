@@ -2,22 +2,22 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"math"
-	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
+	"github.com/chantrumps/felix-perp-api/pkg/margin"
+	"github.com/chantrumps/felix-perp-api/pkg/service"
+	"github.com/chantrumps/felix-perp-api/pkg/types"
 	"github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/book"
-	"github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/margin"
-	"github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/matcher"
+	obmargin "github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/margin"
 	"github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/store"
-	"github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/types"
 	"github.com/ethereum/go-ethereum/common"
+	"math/big"
 )
 
-// scale 与 orderbook/main 口径一致：1 张/1 元 = 1e8。
 const scale = 1e8
 
 func toOnChain(f float64) *big.Int {
@@ -32,18 +32,26 @@ func fromOnChain(i *big.Int) float64 {
 	return f
 }
 
+// Server HTTP API。所有写操作（下单/撤单）统一进入 Service；读操作（深度/保证金）
+// 直接查 orderbook 与 margin manager。
 type Server struct {
-	ob  *book.Orderbook
-	m   *matcher.Matcher
-	st  *store.Store
-	mux *http.ServeMux
+	svc   *service.Service
+	ob    *book.Orderbook
+	mgr   *margin.Manager
+	st    *store.Store
+	mux   *http.ServeMux
 }
 
-func New(ob *book.Orderbook, m *matcher.Matcher, st *store.Store) *Server {
-	return &Server{ob: ob, m: m, st: st, mux: http.NewServeMux()}
+func New(svc *service.Service) *Server {
+	return &Server{svc: svc, mux: http.NewServeMux()}
 }
 
-// RegisterMux 把路由挂到调用方传入的 mux 上（main 负责起 http.Server）。
+func (s *Server) SetStore(ob *book.Orderbook, mgr *margin.Manager, st *store.Store) {
+	s.ob = ob
+	s.mgr = mgr
+	s.st = st
+}
+
 func (s *Server) RegisterMux(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/orders", s.handleOrders)
 	mux.HandleFunc("DELETE /api/orders", s.handleCancel)
@@ -54,142 +62,91 @@ func (s *Server) RegisterMux(mux *http.ServeMux) {
 
 // ---------- 下单 ----------
 
-type orderReq struct {
-	User          string  `json:"user"`
-	ClientOrderID string  `json:"client_order_id"`
-	Symbol        string  `json:"symbol"`
-	Side          string  `json:"side"`
-	Price         float64 `json:"price"`
-	Qty           float64 `json:"qty"`
-}
-
 func (s *Server) handleOrders(w http.ResponseWriter, r *http.Request) {
-	var req orderReq
+	var req types.OrderRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	// 1) 客户端订单号必填且唯一，避免覆盖已在簿订单 / 产生空 ID。
-	req.ClientOrderID = strings.TrimSpace(req.ClientOrderID)
-	if req.ClientOrderID == "" {
-		http.Error(w, "client_order_id is required", http.StatusBadRequest)
-		return
-	}
-	if _, exists := s.ob.GetOrder(req.ClientOrderID); exists {
-		http.Error(w, "client_order_id already exists", http.StatusConflict)
-		return
-	}
-
-	// 2) 方向严格校验：大小写/空格容错，非法值直接 400（不再默认 BUY）。
-	side, err := parseSide(req.Side)
+	res, err := s.svc.PlaceOrder(r.Context(), &req)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	// 3) 价格、数量必须为正，否则撮合/保证金计算会出现 0 量或负名义值。
-	if req.Price <= 0 {
-		http.Error(w, "price must be positive", http.StatusBadRequest)
-		return
-	}
-	if req.Qty <= 0 {
-		http.Error(w, "qty must be positive", http.StatusBadRequest)
-		return
-	}
-
-	order := &types.Order{
-		ID:        req.ClientOrderID,
-		User:      common.HexToAddress(req.User),
-		Nonce:     uint64(time.Now().UnixNano()),
-		Side:      side,
-		Price:     toOnChain(req.Price),
-		Qty:       toOnChain(req.Qty),
-		Expiry:    time.Now().Add(1 * time.Hour).Unix(),
-		Status:    types.StatusOpen,
-		CreatedAt: time.Now(),
-	}
-
-	origQty := new(big.Int).Set(order.Qty)
-
-	fills, err := s.m.Match(order)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	status := "OPEN"
-	if len(fills) > 0 {
-		filledQty := big.NewInt(0)
-		for _, f := range fills {
-			filledQty.Add(filledQty, f.Qty)
+		code := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, service.ErrInvalidRequest), errors.Is(err, service.ErrSignatureInvalid):
+			code = http.StatusBadRequest
+		case errors.Is(err, service.ErrInsufficientFunds):
+			code = http.StatusForbidden
+		case errors.Is(err, service.ErrOrderNotFound):
+			code = http.StatusNotFound
+		case errors.Is(err, service.ErrTradingHalted):
+			code = http.StatusServiceUnavailable
 		}
-		if filledQty.Cmp(origQty) >= 0 {
-			status = "FILLED"
-		} else {
-			status = "PARTIALLY_FILLED"
-		}
-	}
-
-	resp := map[string]any{
-		"client_order_id": req.ClientOrderID,
-		"status":          status,
-	}
-	if len(fills) > 0 {
-		type fillOut struct {
-			Price float64 `json:"price"`
-			Qty   float64 `json:"qty"`
-		}
-		fo := make([]fillOut, 0, len(fills))
-		for _, f := range fills {
-			fo = append(fo, fillOut{Price: fromOnChain(f.Price), Qty: fromOnChain(f.Qty)})
-		}
-		resp["fills"] = fo
+		http.Error(w, err.Error(), code)
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(resp)
-}
-
-// parseSide 严格解析方向：BUY/SELL（大小写、首尾空格容错），其余报错。
-func parseSide(s string) (types.Side, error) {
-	switch strings.ToUpper(strings.TrimSpace(s)) {
-	case "BUY":
-		return types.SideBuy, nil
-	case "SELL":
-		return types.SideSell, nil
-	default:
-		return types.SideBuy, &badSideError{v: s}
-	}
-}
-
-type badSideError struct{ v string }
-
-func (e *badSideError) Error() string {
-	return "bad side " + strconv.Quote(e.v) + ": want BUY/SELL"
+	json.NewEncoder(w).Encode(res)
 }
 
 // ---------- 撤单 ----------
 
-// handleCancel 按 client_order_id 撤单：DELETE /api/orders?id=<client_order_id>
-// 若该单已被撮合吃光或从未存在（已从 orderMap 删除），返回 404。
 func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.URL.Query().Get("id"))
-	if id == "" {
-		http.Error(w, "id is required (?id=<client_order_id>)", http.StatusBadRequest)
+	q := r.URL.Query()
+	orderID := strings.TrimSpace(q.Get("id"))
+	maker := strings.TrimSpace(q.Get("maker"))
+	sig := strings.TrimSpace(q.Get("sig"))
+	nonce := strings.TrimSpace(q.Get("nonce"))
+	expiry := strings.TrimSpace(q.Get("expiry"))
+
+	if orderID == "" {
+		http.Error(w, "id is required (?id=<order_id>)", http.StatusBadRequest)
 		return
 	}
-	if !s.ob.CancelOrder(id) {
-		http.Error(w, "order not found or already filled", http.StatusNotFound)
+	if maker == "" || !common.IsHexAddress(maker) {
+		http.Error(w, "valid maker address is required (?maker=<address>)", http.StatusBadRequest)
+		return
+	}
+	if sig == "" {
+		http.Error(w, "cancel signature is required (?sig=<0x...>)", http.StatusBadRequest)
+		return
+	}
+	if nonce == "" {
+		http.Error(w, "nonce is required (?nonce=<uint>)", http.StatusBadRequest)
+		return
+	}
+	if expiry == "" {
+		http.Error(w, "expiry is required (?expiry=<unix>)", http.StatusBadRequest)
+		return
+	}
+
+	if err := s.svc.CancelOrder(r.Context(), orderID, maker, sig, nonce, expiry); err != nil {
+		code := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, service.ErrInvalidRequest), errors.Is(err, service.ErrSignatureInvalid):
+			code = http.StatusBadRequest
+		case errors.Is(err, service.ErrOrderNotFound), errors.Is(err, service.ErrOrderNotOwned):
+			code = http.StatusNotFound
+		case errors.Is(err, service.ErrAlreadySettled):
+			code = http.StatusConflict
+		case errors.Is(err, service.ErrTradingHalted):
+			code = http.StatusServiceUnavailable
+		}
+		http.Error(w, err.Error(), code)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"ok": true, "cancelled": id})
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "cancelled": orderID})
 }
 
 // ---------- 深度 ----------
 
 func (s *Server) handleDepth(w http.ResponseWriter, r *http.Request) {
+	if s.ob == nil {
+		http.Error(w, "orderbook not initialized", http.StatusInternalServerError)
+		return
+	}
 	bids, asks := s.ob.GetDepth(20)
 
 	type levelOut struct {
@@ -244,8 +201,6 @@ func (s *Server) handleMargin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "mark price must be positive", http.StatusBadRequest)
 		return
 	}
-	// 关键：mark 与持仓 AvgPrice 同尺度（1e8），用 toOnChain 统一四舍五入，
-	// 避免之前 int64(markF*scale) 截断与下单侧取整口径不一致导致 can_liquidate 错位。
 	markPrice := toOnChain(markF)
 
 	positions := s.st.GetAllPositions()
@@ -255,7 +210,7 @@ func (s *Server) handleMargin(w http.ResponseWriter, r *http.Request) {
 		if p.Qty == nil || p.Qty.Sign() == 0 {
 			continue
 		}
-		res := margin.Compute(margin.Position{
+		res := obmargin.Compute(obmargin.Position{
 			UserAddr: p.User,
 			Side:     p.Side.String(),
 			Qty:      p.Qty,
@@ -263,7 +218,7 @@ func (s *Server) handleMargin(w http.ResponseWriter, r *http.Request) {
 		}, markPrice)
 
 		ratioFloat, _ := strconv.ParseFloat(res.MarginRatio.String(), 64)
-		ratioFloat /= float64(margin.WAN) // 万倍基准 -> 倍数（1.0 = 强平线）
+		ratioFloat /= float64(obmargin.WAN)
 
 		items = append(items, marginItem{
 			UserAddr:          p.User,

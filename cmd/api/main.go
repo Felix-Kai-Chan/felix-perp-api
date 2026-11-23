@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"log"
+	"math/big"
 	"net/http"
 	"os"
 	"os/signal"
@@ -12,17 +13,20 @@ import (
 	"time"
 
 	"github.com/chantrumps/felix-perp-api/pkg/api"
+	"github.com/chantrumps/felix-perp-api/pkg/auth"
+	"github.com/chantrumps/felix-perp-api/pkg/margin"
+	"github.com/chantrumps/felix-perp-api/pkg/service"
 
 	"github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/book"
 	"github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/config"
 	"github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/matcher"
 	"github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/store"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/joho/godotenv"
 )
 
 func main() {
-	// config.yaml 在 orderbook 仓库；本进程作为顶层消费者直接引用它。
 	configPath := flag.String("config", "../felix-perp-orderbook/config.yaml", "path to config.yaml")
 	flag.Parse()
 
@@ -47,13 +51,37 @@ func main() {
 	}
 	defer st.Close()
 
-	m.SetStore(st) // Match 完成自动落 fills + 更新持仓
+	m.SetStore(st)
 
 	if err := st.RebuildBook(ctx); err != nil {
 		log.Fatalf(" rebuild book: %v", err)
 	}
 
-	go st.Run(ctx) // 快照 ticker + outbox worker
+	go st.Run(ctx)
+
+	// ---- EIP-712 验签器（ChainID/合约地址来自配置） ----
+	if cfg.Dex.ChainID <= 0 {
+		log.Fatalf("invalid config: dex.chain_id must be set (>0)")
+	}
+	if !common.IsHexAddress(cfg.Dex.ContractAddress) {
+		log.Fatalf("invalid config: dex.contract_address must be a valid hex address")
+	}
+	chainID := big.NewInt(cfg.Dex.ChainID)
+	dexAddr := common.HexToAddress(cfg.Dex.ContractAddress)
+	verifier := auth.NewVerifier(chainID, dexAddr)
+
+	// ---- 保证金管理器（复用同一 PG DSN） ----
+	marginMgr, err := margin.New(cfg.Postgres.DSN)
+	if err != nil {
+		log.Fatalf(" init margin manager: %v", err)
+	}
+	defer marginMgr.Close()
+	if err := marginMgr.EnsureSchema(ctx); err != nil {
+		log.Fatalf(" margin schema: %v", err)
+	}
+
+	// ---- Service 层统一编排 ----
+	svc := service.NewService(verifier, marginMgr, ob, m, st, chainID, dexAddr)
 
 	addr := os.Getenv("LISTEN_ADDR")
 	if addr == "" {
@@ -63,7 +91,8 @@ func main() {
 		addr = ":8080"
 	}
 
-	apiSrv := api.New(ob, m, st)
+	apiSrv := api.New(svc)
+	apiSrv.SetStore(ob, marginMgr, st)
 	mux := http.NewServeMux()
 	apiSrv.RegisterMux(mux)
 
