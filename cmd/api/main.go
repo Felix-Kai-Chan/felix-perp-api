@@ -23,7 +23,11 @@ import (
 	"github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/store"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/joho/godotenv"
+
+	"felix-perp-engine/pkg/contracts"
+	"felix-perp-engine/pkg/price"
 )
 
 func main() {
@@ -93,6 +97,31 @@ func main() {
 
 	apiSrv := api.New(svc)
 	apiSrv.SetStore(ob, marginMgr, st)
+
+	// ---- 标记价格预言机只读绑定（供 /api/margin 与 /api/price 使用） ----
+	// MARK_ORACLE_ADDR 来自环境变量（不修改任何 .env 文件；若未配置，相关接口返回 503）。
+	if markOracleAddr := os.Getenv("MARK_ORACLE_ADDR"); markOracleAddr != "" && common.IsHexAddress(markOracleAddr) {
+		rpcURL := os.Getenv("RPC_URL")
+		if rpcURL == "" {
+			rpcURL = "http://localhost:8545"
+		}
+		moEth, derr := ethclient.Dial(rpcURL)
+		if derr != nil {
+			log.Printf("[api] mark oracle dial rpc failed: %v", derr)
+		} else {
+			defer moEth.Close()
+			mo, cerr := contracts.NewMarkPriceOracle(common.HexToAddress(markOracleAddr), moEth)
+			if cerr != nil {
+				log.Printf("[api] mark oracle bind failed: %v", cerr)
+			} else {
+				apiSrv.SetOracle(price.NewOracleAdapter(mo))
+				log.Printf("[api] mark price oracle bound: %s", markOracleAddr)
+			}
+		}
+	} else {
+		log.Printf("[api] MARK_ORACLE_ADDR not set; /api/margin and /api/price will return 503")
+	}
+
 	mux := http.NewServeMux()
 	apiSrv.RegisterMux(mux)
 

@@ -3,10 +3,13 @@ package service
 import (
 	"context"
 	"crypto/ecdsa"
+	"database/sql"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -708,5 +711,263 @@ func TestMatchPersistenceFailure_Halts(t *testing.T) {
 	}
 	if e.st.IsHalted() {
 		t.Fatal("store should not be halted after recover")
+	}
+}
+
+// ---------- Stage 5B-1：订单幂等 / STP / 订单状态 ----------
+
+func (e *testEnv) orderRow(t *testing.T, id string) (status, filledQty string, ok bool) {
+	t.Helper()
+	var s, fq string
+	err := e.st.DB().QueryRowContext(context.Background(),
+		`SELECT status, filled_qty::text FROM orders WHERE id=$1`, id).Scan(&s, &fq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", false
+	}
+	if err != nil {
+		t.Fatalf("orderRow %s: %v", id, err)
+	}
+	return s, fq, true
+}
+
+func (e *testEnv) orderCount(t *testing.T, id string) int {
+	t.Helper()
+	var n int
+	if err := e.st.DB().QueryRowContext(context.Background(),
+		`SELECT count(*) FROM orders WHERE id=$1`, id).Scan(&n); err != nil {
+		t.Fatalf("orderCount %s: %v", id, err)
+	}
+	return n
+}
+
+func (e *testEnv) fillCount(t *testing.T, id string) int {
+	t.Helper()
+	var n int
+	if err := e.st.DB().QueryRowContext(context.Background(),
+		`SELECT count(*) FROM fills WHERE maker_order_id=$1 OR taker_order_id=$1`, id).Scan(&n); err != nil {
+		t.Fatalf("fillCount %s: %v", id, err)
+	}
+	return n
+}
+
+// TestPlaceOrder_IDConflict_DifferentParams —— 同订单 ID 参数不同/用户不同，明确拒绝，不覆盖。
+func TestPlaceOrder_IDConflict_DifferentParams(t *testing.T) {
+	e := setupEnv(t)
+	defer e.closer()
+	ctx := context.Background()
+
+	keyA := newKey(t)
+	keyB := newKey(t)
+	addrA := crypto.PubkeyToAddress(keyA.PublicKey)
+	e.fund(t, addrA, 1_000_000_000)
+	e.fund(t, crypto.PubkeyToAddress(keyB.PublicKey), 1_000_000_000)
+
+	if _, err := e.svc.PlaceOrder(ctx, e.signedOrderRequest(t, keyA, "conflict-1", true, 1000, 10, 1)); err != nil {
+		t.Fatalf("first place: %v", err)
+	}
+	// 同 ID + 同用户但参数（qty）不同 -> 拒绝。
+	if _, err := e.svc.PlaceOrder(ctx, e.signedOrderRequest(t, keyA, "conflict-1", true, 1000, 20, 2)); !errors.Is(err, ErrOrderIDConflict) {
+		t.Fatalf("different params: want ErrOrderIDConflict, got %v", err)
+	}
+	// 同 ID + 不同用户 -> 拒绝。
+	if _, err := e.svc.PlaceOrder(ctx, e.signedOrderRequest(t, keyB, "conflict-1", true, 1000, 10, 3)); !errors.Is(err, ErrOrderIDConflict) {
+		t.Fatalf("different user: want ErrOrderIDConflict, got %v", err)
+	}
+	if n := e.orderCount(t, "conflict-1"); n != 1 {
+		t.Fatalf("order row count: want 1, got %d", n)
+	}
+	// 只有第一笔的冻结，不因冲突请求重复冻结。
+	required := margin.RequiredMargin(big.NewInt(1000), big.NewInt(10))
+	if acc := e.balance(t, addrA); acc.OrderReserved.Cmp(required) != 0 {
+		t.Fatalf("orderReserved: want %s, got %s", required, acc.OrderReserved)
+	}
+}
+
+// TestPlaceOrder_ConcurrentDuplicateSingleOrder —— 并发重复提交同一订单，只创建一条订单、一次冻结、不重复撮合。
+func TestPlaceOrder_ConcurrentDuplicateSingleOrder(t *testing.T) {
+	e := setupEnv(t)
+	defer e.closer()
+
+	key := newKey(t)
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+	e.fund(t, addr, 1_000_000_000)
+	req := e.signedOrderRequest(t, key, "concurrent-dup", true, 1000, 10, 1)
+
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, errs[i] = e.svc.PlaceOrder(context.Background(), req)
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		// 极端竞态下可能返回 ErrOrderNotFound（claim 冲突但记录暂不可见），但绝不应重复创建/撮合。
+		if err != nil && !errors.Is(err, ErrOrderNotFound) {
+			t.Fatalf("concurrent place[%d] unexpected error: %v", i, err)
+		}
+	}
+	if c := e.orderCount(t, "concurrent-dup"); c != 1 {
+		t.Fatalf("concurrent duplicate must create exactly 1 order row, got %d", c)
+	}
+	if c := e.fillCount(t, "concurrent-dup"); c != 0 {
+		t.Fatalf("resting order should have 0 fills, got %d", c)
+	}
+	required := margin.RequiredMargin(big.NewInt(1000), big.NewInt(10))
+	if acc := e.balance(t, addr); acc.OrderReserved.Cmp(required) != 0 {
+		t.Fatalf("concurrent duplicate must not double-reserve: orderReserved=%s want=%s", acc.OrderReserved, required)
+	}
+}
+
+// TestPlaceOrder_SelfTradeCancelRemainder —— 同用户 maker/taker：不产生 Fill，取消 taker 剩余并释放其冻结。
+func TestPlaceOrder_SelfTradeCancelRemainder(t *testing.T) {
+	e := setupEnv(t)
+	defer e.closer()
+	ctx := context.Background()
+
+	key := newKey(t)
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+	e.fund(t, addr, 1_000_000_000)
+
+	// maker：同用户卖出 10 @1000（挂单）。
+	if _, err := e.svc.PlaceOrder(ctx, e.signedOrderRequest(t, key, "self-mk", false, 1000, 10, 1)); err != nil {
+		t.Fatalf("maker place: %v", err)
+	}
+	// taker：同一用户买入 10 @1000 -> 自成交防护，取消剩余。
+	res, err := e.svc.PlaceOrder(ctx, e.signedOrderRequest(t, key, "self-tk", true, 1000, 10, 2))
+	if err != nil {
+		t.Fatalf("self-trade place: %v", err)
+	}
+	if res.Status != "CANCELLED" {
+		t.Fatalf("self-trade taker status: want CANCELLED, got %s", res.Status)
+	}
+	if len(res.Fills) != 0 || e.fillCount(t, "self-tk") != 0 {
+		t.Fatalf("self-trade must not create fills")
+	}
+	if _, ok := e.ob.GetOrder("self-tk"); ok {
+		t.Fatalf("cancelled taker must not rest in book")
+	}
+	if st, fq, ok := e.orderRow(t, "self-tk"); !ok || st != "CANCELLED" || fq != "0" {
+		t.Fatalf("self-tk row: want CANCELLED/0, got status=%s filled=%s ok=%v", st, fq, ok)
+	}
+	if st, _, ok := e.orderRow(t, "self-mk"); !ok || st != "OPEN" {
+		t.Fatalf("self-mk row: want OPEN, got status=%s ok=%v", st, ok)
+	}
+	// taker 冻结应全部释放，仅剩 maker 的冻结。
+	required := margin.RequiredMargin(big.NewInt(1000), big.NewInt(10))
+	if acc := e.balance(t, addr); acc.OrderReserved.Cmp(required) != 0 {
+		t.Fatalf("after STP only maker reservation should remain: orderReserved=%s want=%s", acc.OrderReserved, required)
+	}
+	if acc := e.balance(t, addr); acc.PositionReserved.Sign() != 0 {
+		t.Fatalf("self-trade must not move margin to position: positionReserved=%s", acc.PositionReserved)
+	}
+}
+
+// TestPlaceOrder_SelfTradeAfterLegalFill —— 先与不同用户成交，再遇同用户 maker：保留合法成交，只取消剩余。
+func TestPlaceOrder_SelfTradeAfterLegalFill(t *testing.T) {
+	e := setupEnv(t)
+	defer e.closer()
+	ctx := context.Background()
+
+	keyU := newKey(t) // 用户 U（既挂单又主动买）
+	keyB := newKey(t) // 用户 B（另一个 maker）
+	addrU := crypto.PubkeyToAddress(keyU.PublicKey)
+	addrB := crypto.PubkeyToAddress(keyB.PublicKey)
+	e.fund(t, addrU, 1_000_000_000)
+	e.fund(t, addrB, 1_000_000_000)
+
+	// 卖盘 FIFO：B 卖 4 @1000，随后 U 卖 6 @1000。
+	if _, err := e.svc.PlaceOrder(ctx, e.signedOrderRequest(t, keyB, "s-b", false, 1000, 4, 1)); err != nil {
+		t.Fatalf("B maker: %v", err)
+	}
+	if _, err := e.svc.PlaceOrder(ctx, e.signedOrderRequest(t, keyU, "s-u", false, 1000, 6, 2)); err != nil {
+		t.Fatalf("U maker: %v", err)
+	}
+	// U 买 10 @1000：先吃 B 的 4，再遇自己的卖单 -> 取消剩余 6。
+	res, err := e.svc.PlaceOrder(ctx, e.signedOrderRequest(t, keyU, "b-u", true, 1000, 10, 3))
+	if err != nil {
+		t.Fatalf("U taker: %v", err)
+	}
+	if res.Status != "CANCELLED" {
+		t.Fatalf("status: want CANCELLED, got %s", res.Status)
+	}
+	if len(res.Fills) != 1 || res.Fills[0].MakerOrderID != "s-b" || res.Fills[0].Qty != "4" {
+		t.Fatalf("want exactly 1 legal fill with s-b qty=4, got %+v", res.Fills)
+	}
+	// 订单状态与累计成交量。
+	if st, fq, _ := e.orderRow(t, "s-b"); st != "FILLED" || fq != "4" {
+		t.Fatalf("s-b: want FILLED/4, got %s/%s", st, fq)
+	}
+	if st, fq, _ := e.orderRow(t, "b-u"); st != "CANCELLED" || fq != "4" {
+		t.Fatalf("b-u: want CANCELLED/4, got %s/%s", st, fq)
+	}
+	if st, fq, _ := e.orderRow(t, "s-u"); st != "OPEN" || fq != "0" {
+		t.Fatalf("s-u: want OPEN/0, got %s/%s", st, fq)
+	}
+	// 资金：U 的 taker 成交 4 转为仓位保证金、剩余 6 释放；U 另有 s-u 的 6 冻结。
+	uAcc := e.balance(t, addrU)
+	wantUOrderReserved := margin.RequiredMargin(big.NewInt(1000), big.NewInt(6))
+	wantUPositionReserved := margin.RequiredMargin(big.NewInt(1000), big.NewInt(4))
+	if uAcc.OrderReserved.Cmp(wantUOrderReserved) != 0 {
+		t.Fatalf("U orderReserved: want %s, got %s", wantUOrderReserved, uAcc.OrderReserved)
+	}
+	if uAcc.PositionReserved.Cmp(wantUPositionReserved) != 0 {
+		t.Fatalf("U positionReserved: want %s, got %s", wantUPositionReserved, uAcc.PositionReserved)
+	}
+	bAcc := e.balance(t, addrB)
+	if bAcc.OrderReserved.Sign() != 0 || bAcc.PositionReserved.Cmp(wantUPositionReserved) != 0 {
+		t.Fatalf("B buckets: want orderReserved=0 positionReserved=%s, got %s/%s",
+			wantUPositionReserved, bAcc.OrderReserved, bAcc.PositionReserved)
+	}
+}
+
+// TestOrderStatus_PartialAndFilled —— 部分成交 PARTIAL、累计成交量正确、全部成交 FILLED、撤单 CANCELLED。
+func TestOrderStatus_PartialAndFilled(t *testing.T) {
+	e := setupEnv(t)
+	defer e.closer()
+	ctx := context.Background()
+
+	keyM := newKey(t)
+	keyT := newKey(t)
+	e.fund(t, crypto.PubkeyToAddress(keyM.PublicKey), 1_000_000_000)
+	e.fund(t, crypto.PubkeyToAddress(keyT.PublicKey), 1_000_000_000)
+
+	// maker 挂 10。
+	if _, err := e.svc.PlaceOrder(ctx, e.signedOrderRequest(t, keyM, "m-10", false, 1000, 10, 1)); err != nil {
+		t.Fatalf("maker place: %v", err)
+	}
+	if st, fq, _ := e.orderRow(t, "m-10"); st != "OPEN" || fq != "0" {
+		t.Fatalf("resting maker: want OPEN/0, got %s/%s", st, fq)
+	}
+	// taker 买 4 -> maker PARTIAL/4，taker FILLED/4。
+	if _, err := e.svc.PlaceOrder(ctx, e.signedOrderRequest(t, keyT, "t-4", true, 1000, 4, 1)); err != nil {
+		t.Fatalf("taker4: %v", err)
+	}
+	if st, fq, _ := e.orderRow(t, "m-10"); st != "PARTIAL" || fq != "4" {
+		t.Fatalf("maker after partial: want PARTIAL/4, got %s/%s", st, fq)
+	}
+	if st, fq, _ := e.orderRow(t, "t-4"); st != "FILLED" || fq != "4" {
+		t.Fatalf("taker4: want FILLED/4, got %s/%s", st, fq)
+	}
+	// taker 再买 6 -> maker 累计 10 -> FILLED。
+	if _, err := e.svc.PlaceOrder(ctx, e.signedOrderRequest(t, keyT, "t-6", true, 1000, 6, 2)); err != nil {
+		t.Fatalf("taker6: %v", err)
+	}
+	if st, fq, _ := e.orderRow(t, "m-10"); st != "FILLED" || fq != "10" {
+		t.Fatalf("maker after full: want FILLED/10, got %s/%s", st, fq)
+	}
+	// 新挂单后撤单 -> CANCELLED。
+	if _, err := e.svc.PlaceOrder(ctx, e.signedOrderRequest(t, keyM, "m-cancel", true, 900, 5, 3)); err != nil {
+		t.Fatalf("cancelable place: %v", err)
+	}
+	if err := e.cancel(t, keyM, "m-cancel"); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if st, fq, _ := e.orderRow(t, "m-cancel"); st != "CANCELLED" || fq != "0" {
+		t.Fatalf("cancelled order: want CANCELLED/0, got %s/%s", st, fq)
 	}
 }

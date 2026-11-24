@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/chantrumps/felix-perp-api/pkg/auth"
+	obtypes "github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/types"
 	"github.com/ethereum/go-ethereum/common"
 )
 
@@ -52,6 +53,12 @@ func (r *OrderRequest) Validate() error {
 	if strings.TrimSpace(r.ClientOrderID) == "" {
 		return errors.New("client_order_id required")
 	}
+	if strings.TrimSpace(r.Symbol) == "" {
+		r.Symbol = obtypes.DefaultSymbol
+	}
+	if r.Symbol != obtypes.DefaultSymbol {
+		return fmt.Errorf("unsupported symbol %q", r.Symbol)
+	}
 	if !common.IsHexAddress(r.Maker) {
 		return errors.New("invalid maker address")
 	}
@@ -64,6 +71,9 @@ func (r *OrderRequest) Validate() error {
 	price, ok := new(big.Int).SetString(r.Price, 10)
 	if !ok || price.Sign() <= 0 {
 		return errors.New("price must be a positive decimal integer")
+	}
+	if err := obtypes.ValidateBTCPerpPrice(price); err != nil {
+		return err
 	}
 	qty, ok := new(big.Int).SetString(r.Qty, 10)
 	if !ok || qty.Sign() <= 0 {

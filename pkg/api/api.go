@@ -1,9 +1,11 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
-	"math"
+	"fmt"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -14,17 +16,22 @@ import (
 	"github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/book"
 	obmargin "github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/margin"
 	"github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/store"
+	obtypes "github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/types"
 	"github.com/ethereum/go-ethereum/common"
-	"math/big"
 )
 
 const scale = 1e8
 
-func toOnChain(f float64) *big.Int {
-	return big.NewInt(int64(math.Round(f * scale)))
-}
+// e8 / e10 用于 1e8 与 1e18 之间的整数精度转换，禁止 float64。
+var (
+	e8  = big.NewInt(1e8)
+	e10 = big.NewInt(1e10)
+)
 
 func fromOnChain(i *big.Int) float64 {
+	if i == nil {
+		return 0
+	}
 	f, _ := new(big.Float).Quo(
 		new(big.Float).SetInt(i),
 		new(big.Float).SetInt64(scale),
@@ -32,14 +39,26 @@ func fromOnChain(i *big.Int) float64 {
 	return f
 }
 
+// MarkPriceOracleReader 只读访问链上可信标记价格。
+type MarkPriceOracleReader interface {
+	GetMarkPriceSafe(ctx context.Context) (*big.Int, bool, error)
+}
+
+// PositionSource 提供当前持仓快照。
+type PositionSource interface {
+	GetAllPositions() []*obtypes.Position
+}
+
 // Server HTTP API。所有写操作（下单/撤单）统一进入 Service；读操作（深度/保证金）
 // 直接查 orderbook 与 margin manager。
 type Server struct {
-	svc *service.Service
-	ob  *book.Orderbook
-	mgr *margin.Manager
-	st  *store.Store
-	mux *http.ServeMux
+	svc    *service.Service
+	ob     *book.Orderbook
+	mgr    *margin.Manager
+	st     *store.Store
+	pos    PositionSource
+	oracle MarkPriceOracleReader
+	mux    *http.ServeMux
 }
 
 func New(svc *service.Service) *Server {
@@ -50,13 +69,23 @@ func (s *Server) SetStore(ob *book.Orderbook, mgr *margin.Manager, st *store.Sto
 	s.ob = ob
 	s.mgr = mgr
 	s.st = st
+	if st != nil {
+		s.pos = st
+	}
 }
+
+// SetPositions 允许注入持仓来源（测试用）。
+func (s *Server) SetPositions(p PositionSource) { s.pos = p }
+
+// SetOracle 注入链上可信 Mark Price 读取器。未注入时保证金/价格接口返回 503。
+func (s *Server) SetOracle(o MarkPriceOracleReader) { s.oracle = o }
 
 func (s *Server) RegisterMux(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/orders", s.handleOrders)
 	mux.HandleFunc("DELETE /api/orders", s.handleCancel)
 	mux.HandleFunc("GET /api/depth", s.handleDepth)
 	mux.HandleFunc("GET /api/margin", s.handleMargin)
+	mux.HandleFunc("GET /api/price", s.handlePrice)
 	s.mux = mux
 }
 
@@ -77,6 +106,8 @@ func (s *Server) handleOrders(w http.ResponseWriter, r *http.Request) {
 			code = http.StatusBadRequest
 		case errors.Is(err, service.ErrInsufficientFunds):
 			code = http.StatusForbidden
+		case errors.Is(err, service.ErrOrderIDConflict):
+			code = http.StatusConflict
 		case errors.Is(err, service.ErrOrderNotFound):
 			code = http.StatusNotFound
 		case errors.Is(err, service.ErrTradingHalted):
@@ -169,7 +200,7 @@ func (s *Server) handleDepth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// ---------- 保证金 / 强平判定（只读） ----------
+// ---------- 保证金 / 强平判定（只读，可信 Mark Price） ----------
 
 type marginItem struct {
 	UserAddr          string  `json:"user_addr"`
@@ -186,28 +217,48 @@ type marginItem struct {
 	CanLiquidate      bool    `json:"can_liquidate"`
 }
 
-func (s *Server) handleMargin(w http.ResponseWriter, r *http.Request) {
-	markStr := r.URL.Query().Get("mark")
-	if markStr == "" {
-		http.Error(w, "mark price required (?mark=64000)", http.StatusBadRequest)
-		return
+// trustedMarkPriceE8 从链上 MarkPriceOracle 读取可信标记价格并转换为 1e8 精度。
+// 任何失败（未配置、RPC 失败、valid=false、价格非正、转换后为 0）都返回错误，
+// 绝不允许回退到用户传入价格、Index Price 或 Last Price。
+func (s *Server) trustedMarkPriceE8(ctx context.Context) (*big.Int, error) {
+	if s.oracle == nil {
+		return nil, errors.New("mark price oracle not configured")
 	}
-	markF, err := strconv.ParseFloat(markStr, 64)
+	price1e18, valid, err := s.oracle.GetMarkPriceSafe(ctx)
 	if err != nil {
-		http.Error(w, "invalid mark price", http.StatusBadRequest)
-		return
+		return nil, fmt.Errorf("read mark price oracle: %w", err)
 	}
-	if markF <= 0 {
-		http.Error(w, "mark price must be positive", http.StatusBadRequest)
-		return
+	if !valid {
+		return nil, errors.New("mark price invalid or stale")
 	}
-	markPrice := toOnChain(markF)
+	if price1e18 == nil || price1e18.Sign() <= 0 {
+		return nil, errors.New("mark price not positive")
+	}
+	// 1e18 -> 1e8：整数除法，向下取整，不使用 float64。
+	price1e8 := new(big.Int).Div(price1e18, e10)
+	if price1e8.Sign() <= 0 {
+		return nil, errors.New("mark price rounds to zero at 1e8 precision")
+	}
+	return price1e8, nil
+}
 
-	positions := s.st.GetAllPositions()
+func (s *Server) handleMargin(w http.ResponseWriter, r *http.Request) {
+	// 安全要求：绝不信任客户端传入的 mark（?mark=），统一由服务端读取链上 Oracle。
+	markPrice, err := s.trustedMarkPriceE8(r.Context())
+	if err != nil {
+		http.Error(w, "margin unavailable: "+err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+
+	if s.pos == nil {
+		http.Error(w, "positions unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	positions := s.pos.GetAllPositions()
 
 	items := make([]marginItem, 0, len(positions))
 	for _, p := range positions {
-		if p.Qty == nil || p.Qty.Sign() == 0 {
+		if p == nil || p.Qty == nil || p.Qty.Sign() == 0 {
 			continue
 		}
 		res := obmargin.Compute(obmargin.Position{
@@ -238,7 +289,71 @@ func (s *Server) handleMargin(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
-		"mark_price": markStr,
-		"positions":  items,
+		"mark_price":     format1e8(markPrice),
+		"mark_price_1e8": markPrice.String(),
+		"mark_source":    "MarkPriceOracle.getMarkPriceSafe",
+		"positions":      items,
 	})
+}
+
+// ---------- 价格查询（只读，可信 Mark Price） ----------
+
+func (s *Server) handlePrice(w http.ResponseWriter, r *http.Request) {
+	if s.oracle == nil {
+		http.Error(w, "price unavailable: mark price oracle not configured", http.StatusServiceUnavailable)
+		return
+	}
+	price1e18, valid, err := s.oracle.GetMarkPriceSafe(r.Context())
+	if err != nil {
+		http.Error(w, "price unavailable: "+err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	if price1e18 == nil {
+		http.Error(w, "price unavailable: nil mark price", http.StatusServiceUnavailable)
+		return
+	}
+
+	price1e8 := new(big.Int).Div(price1e18, e10)
+
+	// 只返回合约确实提供的字段（markPrice / valid）。合约未公开 indexPrice、
+	// lastPrice、updatedAt，故不伪造这些字段。
+	resp := map[string]any{
+		"symbol":          "BTC-PERP",
+		"unit":            "USD",
+		"valid":           valid,
+		"mark_price":      format1e8(price1e8),
+		"mark_price_1e8":  price1e8.String(),
+		"mark_price_1e18": price1e18.String(),
+		"source":          "MarkPriceOracle.getMarkPriceSafe",
+		"precision": map[string]int{
+			"api_decimals":      8,
+			"on_chain_decimals": 18,
+		},
+	}
+	if !valid {
+		resp["warning"] = "mark price is stale or not yet initialized"
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(resp)
+}
+
+// format1e8 把 1e8 精度的整数格式化为带 8 位小数的十进制字符串（纯整数运算）。
+func format1e8(v *big.Int) string {
+	if v == nil {
+		return "0.00000000"
+	}
+	neg := v.Sign() < 0
+	abs := new(big.Int).Abs(v)
+	q := new(big.Int).Quo(abs, e8)
+	r := new(big.Int).Rem(abs, e8)
+	frac := r.String()
+	if pad := 8 - len(frac); pad > 0 {
+		frac = strings.Repeat("0", pad) + frac
+	}
+	sign := ""
+	if neg {
+		sign = "-"
+	}
+	return sign + q.String() + "." + frac
 }
