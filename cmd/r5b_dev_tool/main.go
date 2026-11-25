@@ -141,7 +141,16 @@ func main() {
 	dexAddr := common.HexToAddress(dexAddress)
 	verifier := auth.NewVerifier(chainIDBig, dexAddr)
 
-	svc := service.NewService(verifier, mgr, ob, m, st, chainIDBig, dexAddr)
+	repo := service.NewPGOrderRepository(st.DB())
+	querySvc := service.NewOrderQueryService(st.DB())
+	exec := service.NewGTCExecution(mgr, m, st, ob, querySvc, querySvc)
+	cancelPort := service.NewCancelPort(st, ob, repo, mgr)
+	svc := service.NewOrderEntry(verifier, repo, querySvc, exec, service.NewHaltGate(st), cancelPort, st)
+	svc.SetRisk(service.BasicOrderRisk{})
+
+	if _, err := service.NewRecoveryCoordinator(st.DB(), repo, st, cancelPort, mgr, st).Recover(ctx); err != nil {
+		log.Fatalf("dev tool startup recovery: %v", err)
+	}
 
 	requiredMargin := new(big.Int).Mul(big.NewInt(price1e8), big.NewInt(qty))
 	requiredMargin.Div(requiredMargin, big.NewInt(leverage))

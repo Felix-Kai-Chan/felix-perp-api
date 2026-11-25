@@ -49,10 +49,39 @@ type PositionSource interface {
 	GetAllPositions() []*obtypes.Position
 }
 
+// QueryGateway 是 API 对 Service 层的只读契约。
+// 正式 Service 的查询入口（service.OrderQueryService）单独满足该契约，可在写路径
+// 就绪前先完成读路径切换。
+type QueryGateway interface {
+	ListUserOrders(ctx context.Context, user, status, cursor string, limit int) ([]types.OrderView, string, error)
+	GetOrder(ctx context.Context, orderID, user string) (*types.OrderView, error)
+	ListUserFills(ctx context.Context, user, orderID, cursor string, limit int) ([]types.FillView, string, error)
+	GetFillSettlement(ctx context.Context, fillID int64) (*types.SettlementView, error)
+}
+
+// CommandGateway 是 API 对 Service 层的写契约。
+type CommandGateway interface {
+	PlaceOrder(ctx context.Context, req *types.OrderRequest) (*types.OrderResult, error)
+	CancelOrder(ctx context.Context, orderID, makerHex, sigHex, nonceStr, expiryStr string) error
+}
+
+// OrderGateway 是 API 对 Service 层的完整依赖契约。
+type OrderGateway interface {
+	CommandGateway
+	QueryGateway
+}
+
+var (
+	// 正式 Service 的写路径与只读路径均满足完整契约。
+	_ CommandGateway = (*service.OrderEntry)(nil)
+	// 正式 Service 的查询入口已满足只读契约。
+	_ QueryGateway = (*service.OrderQueryService)(nil)
+)
+
 // Server HTTP API。所有写操作（下单/撤单）统一进入 Service；读操作（深度/保证金）
 // 直接查 orderbook 与 margin manager。
 type Server struct {
-	svc    *service.Service
+	svc    OrderGateway
 	ob     *book.Orderbook
 	mgr    *margin.Manager
 	st     *store.Store
@@ -61,7 +90,7 @@ type Server struct {
 	mux    *http.ServeMux
 }
 
-func New(svc *service.Service) *Server {
+func New(svc OrderGateway) *Server {
 	return &Server{svc: svc, mux: http.NewServeMux()}
 }
 
@@ -83,10 +112,104 @@ func (s *Server) SetOracle(o MarkPriceOracleReader) { s.oracle = o }
 func (s *Server) RegisterMux(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/orders", s.handleOrders)
 	mux.HandleFunc("DELETE /api/orders", s.handleCancel)
+	mux.HandleFunc("GET /api/orders", s.handleListOrders)
+	mux.HandleFunc("GET /api/orders/{id}", s.handleGetOrder)
+	mux.HandleFunc("GET /api/fills", s.handleListFills)
+	mux.HandleFunc("GET /api/fills/{id}/settlement", s.handleFillSettlement)
 	mux.HandleFunc("GET /api/depth", s.handleDepth)
 	mux.HandleFunc("GET /api/margin", s.handleMargin)
 	mux.HandleFunc("GET /api/price", s.handlePrice)
 	s.mux = mux
+}
+
+// ---------- 只读查询（订单 / 成交 / 结算） ----------
+
+// queryErrorCode 把只读查询错误映射为 HTTP 状态码。
+func queryErrorCode(err error) int {
+	switch {
+	case errors.Is(err, service.ErrInvalidRequest), errors.Is(err, service.ErrInvalidCursor):
+		return http.StatusBadRequest
+	case errors.Is(err, service.ErrOrderNotFound), errors.Is(err, service.ErrFillNotFound):
+		return http.StatusNotFound
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+func parseLimitParam(v string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	user := strings.TrimSpace(q.Get("user"))
+	if !common.IsHexAddress(user) {
+		http.Error(w, "valid user address required (?user=0x...)", http.StatusBadRequest)
+		return
+	}
+	orders, next, err := s.svc.ListUserOrders(r.Context(), user, strings.TrimSpace(q.Get("status")), strings.TrimSpace(q.Get("cursor")), parseLimitParam(q.Get("limit")))
+	if err != nil {
+		http.Error(w, err.Error(), queryErrorCode(err))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"orders": orders, "next_cursor": next})
+}
+
+func (s *Server) handleGetOrder(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	user := strings.TrimSpace(r.URL.Query().Get("user"))
+	if id == "" {
+		http.Error(w, "order id required", http.StatusBadRequest)
+		return
+	}
+	if !common.IsHexAddress(user) {
+		http.Error(w, "valid user address required (?user=0x...)", http.StatusBadRequest)
+		return
+	}
+	order, err := s.svc.GetOrder(r.Context(), id, user)
+	if err != nil {
+		http.Error(w, err.Error(), queryErrorCode(err))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(order)
+}
+
+func (s *Server) handleListFills(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	user := strings.TrimSpace(q.Get("user"))
+	if !common.IsHexAddress(user) {
+		http.Error(w, "valid user address required (?user=0x...)", http.StatusBadRequest)
+		return
+	}
+	fills, next, err := s.svc.ListUserFills(r.Context(), user, strings.TrimSpace(q.Get("order_id")), strings.TrimSpace(q.Get("cursor")), parseLimitParam(q.Get("limit")))
+	if err != nil {
+		http.Error(w, err.Error(), queryErrorCode(err))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"fills": fills, "next_cursor": next})
+}
+
+func (s *Server) handleFillSettlement(w http.ResponseWriter, r *http.Request) {
+	idStr := strings.TrimSpace(r.PathValue("id"))
+	fillID, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil || fillID <= 0 {
+		http.Error(w, "valid fill id required", http.StatusBadRequest)
+		return
+	}
+	settlement, err := s.svc.GetFillSettlement(r.Context(), fillID)
+	if err != nil {
+		http.Error(w, err.Error(), queryErrorCode(err))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(settlement)
 }
 
 // ---------- 下单 ----------

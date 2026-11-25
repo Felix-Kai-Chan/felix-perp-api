@@ -30,6 +30,16 @@ import (
 	"felix-perp-engine/pkg/price"
 )
 
+// formalGateway 组装正式 Service 的写入与只读入口，满足 api.OrderGateway，
+// 供 cmd/api 生产切换使用。OrderEntry 负责 PlaceOrder/CancelOrder，
+// OrderQueryService 负责全部读路径；两者共享同一数据库与 Store。
+type formalGateway struct {
+	*service.OrderEntry
+	*service.OrderQueryService
+}
+
+var _ api.OrderGateway = (*formalGateway)(nil)
+
 func main() {
 	configPath := flag.String("config", "../felix-perp-orderbook/config.yaml", "path to config.yaml")
 	flag.Parse()
@@ -56,6 +66,25 @@ func main() {
 	defer st.Close()
 
 	m.SetStore(st)
+
+	// ---- Outbox → Kafka 真实投递（可选，单实例） ----
+	// 只有 broker 确认后才更新 published_at；未启用时事件保持未发布，不会被误标记。
+	if cfg.Kafka.Enabled {
+		kpub, kerr := store.NewKafkaPublisher(store.KafkaPublisherConfig{
+			Brokers:         cfg.Kafka.Brokers,
+			Topic:           cfg.Kafka.Topic,
+			ClientID:        cfg.Kafka.ClientID,
+			DeliveryTimeout: time.Duration(cfg.Kafka.DeliveryTimeout) * time.Millisecond,
+		})
+		if kerr != nil {
+			log.Fatalf(" init kafka publisher: %v", kerr)
+		}
+		st.SetPublisher(kpub)
+		defer kpub.Close()
+		log.Printf("[outbox] kafka delivery enabled: brokers=%v topic=%s", cfg.Kafka.Brokers, cfg.Kafka.Topic)
+	} else {
+		log.Printf("[outbox] kafka delivery disabled: outbox events stay unpublished until a publisher is configured")
+	}
 
 	if err := st.RebuildBook(ctx); err != nil {
 		log.Fatalf(" rebuild book: %v", err)
@@ -84,8 +113,27 @@ func main() {
 		log.Fatalf(" margin schema: %v", err)
 	}
 
-	// ---- Service 层统一编排 ----
-	svc := service.NewService(verifier, marginMgr, ob, m, st, chainID, dexAddr)
+	// ---- Service 层统一编排：正式 Service 接管写路径 ----
+	repo := service.NewPGOrderRepository(st.DB())
+	querySvc := service.NewOrderQueryService(st.DB())
+	entry := service.NewProductionOrderEntry(verifier, repo, querySvc, marginMgr, m, st, ob)
+
+	// A. 启动恢复：必须在 API 接受交易请求前完成；失败则阻止服务启动。
+	recoverer := service.NewRecoveryCoordinator(
+		st.DB(), repo, st,
+		service.NewCancelPort(st, ob, repo, marginMgr),
+		marginMgr, st,
+	)
+	report, err := recoverer.Recover(ctx)
+	if err != nil {
+		log.Fatalf(" startup recovery: %v", err)
+	}
+	log.Printf(" startup recovery done: claimed=%d finalized=%d rolled_back=%d uncertain=%d fill_recovered=%d cancel_release_pending=%d cancel_release_done=%d",
+		report.ClaimedOrders, report.FinalizedOrders, report.RolledBackClaims, report.UncertainClaims,
+		report.RecoveredFills, report.CancelReleasePending, report.CancelReleaseDone)
+
+	// 正式写路径与只读路径统一为新 Service，不再绑定旧 *service.Service。
+	gw := &formalGateway{OrderEntry: entry, OrderQueryService: querySvc}
 
 	addr := os.Getenv("LISTEN_ADDR")
 	if addr == "" {
@@ -95,7 +143,7 @@ func main() {
 		addr = ":8080"
 	}
 
-	apiSrv := api.New(svc)
+	apiSrv := api.New(gw)
 	apiSrv.SetStore(ob, marginMgr, st)
 
 	// ---- 标记价格预言机只读绑定（供 /api/margin 与 /api/price 使用） ----

@@ -2,7 +2,9 @@ package margin
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"math/big"
 	"os"
 	"strconv"
@@ -27,6 +29,22 @@ func testDSN() string {
 	return ""
 }
 
+const marginTestDatabase = "felix_perp_test"
+
+// marginTestUser 是本包测试专用账户，与 orderbook store 测试使用的地址隔离。
+const marginTestUser = "0xcccccccccccccccccccccccccccccccccccccccc"
+
+func verifyMarginTestDatabase(ctx context.Context, db *sql.DB) error {
+	var name string
+	if err := db.QueryRowContext(ctx, `SELECT current_database()`).Scan(&name); err != nil {
+		return fmt.Errorf("query current_database: %w", err)
+	}
+	if name != marginTestDatabase {
+		return fmt.Errorf("connected database %q is not %q", name, marginTestDatabase)
+	}
+	return nil
+}
+
 func newTestManager(t *testing.T) *Manager {
 	t.Helper()
 	dsn := testDSN()
@@ -42,11 +60,20 @@ func newTestManager(t *testing.T) *Manager {
 		m.Close()
 		t.Fatalf("ensure schema: %v", err)
 	}
-	// 每个测试用例独立：清空保证金表，避免跨用例的幂等键冲突与残余状态。
-	for _, tbl := range []string{"margin_ledger", "margin_reservations", "position_margin", "account_margin"} {
-		if _, err := m.db.ExecContext(ctx, `DELETE FROM `+tbl); err != nil {
+	if err := verifyMarginTestDatabase(ctx, m.db); err != nil {
+		m.Close()
+		t.Fatalf("refusing to run margin test: %v", err)
+	}
+	// 仅清理本包测试账户的保证金数据，不做全表 DELETE（避免跨包并行互相删除）。
+	for _, q := range []string{
+		`DELETE FROM margin_ledger WHERE user_addr=$1`,
+		`DELETE FROM margin_reservations WHERE user_addr=$1`,
+		`DELETE FROM position_margin WHERE user_addr=$1`,
+		`DELETE FROM account_margin WHERE user_addr=$1`,
+	} {
+		if _, err := m.db.ExecContext(ctx, q, marginTestUser); err != nil {
 			m.Close()
-			t.Fatalf("clean %s: %v", tbl, err)
+			t.Fatalf("clean margin test data: %v", err)
 		}
 	}
 	return m
@@ -82,7 +109,7 @@ func assertBuckets(t *testing.T, acc Account, wantBalance, wantOrder, wantPos *b
 func TestBalance_EmptyAccount(t *testing.T) {
 	m := newTestManager(t)
 	defer m.Close()
-	user := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	user := "0xcccccccccccccccccccccccccccccccccccccccc"
 	acc := mustBalance(t, m, user)
 	if acc.Balance.Sign() != 0 || acc.OrderReserved.Sign() != 0 ||
 		acc.PositionReserved.Sign() != 0 || acc.Available.Sign() != 0 {
@@ -95,7 +122,7 @@ func TestReserve_Normal(t *testing.T) {
 	m := newTestManager(t)
 	defer m.Close()
 	ctx := context.Background()
-	user := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	user := "0xcccccccccccccccccccccccccccccccccccccccc"
 	orderID := "order-1"
 
 	if err := m.Deposit(ctx, user, testFund, idemDeposit(user)); err != nil {
@@ -112,7 +139,7 @@ func TestReserve_InsufficientFails(t *testing.T) {
 	m := newTestManager(t)
 	defer m.Close()
 	ctx := context.Background()
-	user := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	user := "0xcccccccccccccccccccccccccccccccccccccccc"
 	orderID := "order-insuff"
 
 	if err := m.Deposit(ctx, user, big.NewInt(1), idemDeposit(user)); err != nil {
@@ -136,7 +163,7 @@ func TestReserve_ConcurrentOrdersSerialize(t *testing.T) {
 	m := newTestManager(t)
 	defer m.Close()
 	ctx := context.Background()
-	user := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	user := "0xcccccccccccccccccccccccccccccccccccccccc"
 
 	if err := m.Deposit(ctx, user, testFund, idemDeposit(user)); err != nil {
 		t.Fatalf("deposit: %v", err)
@@ -164,7 +191,7 @@ func TestReserve_DuplicateSubmitIdempotent(t *testing.T) {
 	m := newTestManager(t)
 	defer m.Close()
 	ctx := context.Background()
-	user := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	user := "0xcccccccccccccccccccccccccccccccccccccccc"
 	orderID := "order-dup"
 
 	if err := m.Deposit(ctx, user, testFund, idemDeposit(user)); err != nil {
@@ -196,7 +223,7 @@ func TestFill_PartialMovesToPosition(t *testing.T) {
 	m := newTestManager(t)
 	defer m.Close()
 	ctx := context.Background()
-	user := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	user := "0xcccccccccccccccccccccccccccccccccccccccc"
 	orderID := "order-partial"
 
 	if err := m.Deposit(ctx, user, testFund, idemDeposit(user)); err != nil {
@@ -236,7 +263,7 @@ func TestFill_MultiplePartial(t *testing.T) {
 	m := newTestManager(t)
 	defer m.Close()
 	ctx := context.Background()
-	user := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	user := "0xcccccccccccccccccccccccccccccccccccccccc"
 	orderID := "order-multi"
 
 	if err := m.Deposit(ctx, user, testFund, idemDeposit(user)); err != nil {
@@ -261,7 +288,7 @@ func TestFill_FullMovesToPosition(t *testing.T) {
 	m := newTestManager(t)
 	defer m.Close()
 	ctx := context.Background()
-	user := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	user := "0xcccccccccccccccccccccccccccccccccccccccc"
 	orderID := "order-full"
 
 	if err := m.Deposit(ctx, user, testFund, idemDeposit(user)); err != nil {
@@ -282,7 +309,7 @@ func TestFill_DuplicateNoDoubleTransfer(t *testing.T) {
 	m := newTestManager(t)
 	defer m.Close()
 	ctx := context.Background()
-	user := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	user := "0xcccccccccccccccccccccccccccccccccccccccc"
 	orderID := "order-fill-dup"
 
 	if err := m.Deposit(ctx, user, testFund, idemDeposit(user)); err != nil {
@@ -314,7 +341,7 @@ func TestCancel_ReleasesRemainingOnly(t *testing.T) {
 	m := newTestManager(t)
 	defer m.Close()
 	ctx := context.Background()
-	user := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	user := "0xcccccccccccccccccccccccccccccccccccccccc"
 	orderID := "order-cancel"
 
 	if err := m.Deposit(ctx, user, testFund, idemDeposit(user)); err != nil {
@@ -350,7 +377,7 @@ func TestCancel_Duplicate(t *testing.T) {
 	m := newTestManager(t)
 	defer m.Close()
 	ctx := context.Background()
-	user := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	user := "0xcccccccccccccccccccccccccccccccccccccccc"
 	orderID := "order-cancel-dup"
 
 	if err := m.Deposit(ctx, user, testFund, idemDeposit(user)); err != nil {
@@ -379,7 +406,7 @@ func TestReleasePosition_Interface(t *testing.T) {
 	m := newTestManager(t)
 	defer m.Close()
 	ctx := context.Background()
-	user := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	user := "0xcccccccccccccccccccccccccccccccccccccccc"
 	orderID := "order-close"
 
 	if err := m.Deposit(ctx, user, testFund, idemDeposit(user)); err != nil {
@@ -407,7 +434,7 @@ func TestLedger_Traceability(t *testing.T) {
 	m := newTestManager(t)
 	defer m.Close()
 	ctx := context.Background()
-	user := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	user := "0xcccccccccccccccccccccccccccccccccccccccc"
 	orderID := "order-ledger"
 
 	if err := m.Deposit(ctx, user, testFund, idemDeposit(user)); err != nil {

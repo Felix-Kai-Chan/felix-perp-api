@@ -28,11 +28,15 @@ type OrderRequest struct {
 	Nonce         string `json:"nonce"`
 	Expiry        int64  `json:"expiry"`
 	FeeRate       string `json:"fee_rate"`
-	Signature     string `json:"signature"`
+	// TimeInForce off-chain matching policy; NOT part of EIP-712 signature.
+	TimeInForce string `json:"tif,omitempty"`
+	Signature   string `json:"signature"`
 }
 
 // FillResult 单笔成交的输出。
 type FillResult struct {
+	EventID      string `json:"event_id,omitempty"`
+	FillID       int64  `json:"fill_id,omitempty"`
 	MakerOrderID string `json:"maker_order_id"`
 	TakerOrderID string `json:"taker_order_id"`
 	Maker        string `json:"maker"`
@@ -45,13 +49,63 @@ type FillResult struct {
 type OrderResult struct {
 	ClientOrderID string       `json:"client_order_id"`
 	Status        string       `json:"status"`
+	OriginalQty   string       `json:"original_qty,omitempty"`
+	FilledQty     string       `json:"filled_qty,omitempty"`
+	RemainingQty  string       `json:"remaining_qty,omitempty"`
+	EnteredBook   bool         `json:"entered_book,omitempty"`
+	FullyFilled   bool         `json:"fully_filled,omitempty"`
+	StoppedBySTP  bool         `json:"stopped_by_stp,omitempty"`
 	Fills         []FillResult `json:"fills,omitempty"`
+}
+
+// OrderView 是用户订单查询视图。RemainingQty 由 original_qty-filled_qty 推导。
+type OrderView struct {
+	OrderID      string `json:"order_id"`
+	UserAddr     string `json:"user_addr"`
+	Side         string `json:"side"`
+	Price        string `json:"price"`
+	OriginalQty  string `json:"original_qty"`
+	FilledQty    string `json:"filled_qty"`
+	RemainingQty string `json:"remaining_qty"`
+	Status       string `json:"status"`
+	CreatedAt    string `json:"created_at"`
+}
+
+// FillView 是用户成交查询视图。手续费未返回：当前 fills/order_signatures
+// 的关联不能可靠还原每笔成交的实际手续费金额。
+type FillView struct {
+	FillID       int64   `json:"fill_id"`
+	MakerOrderID string  `json:"maker_order_id"`
+	TakerOrderID string  `json:"taker_order_id"`
+	MakerUser    string  `json:"maker_user"`
+	TakerUser    string  `json:"taker_user"`
+	Price        string  `json:"price"`
+	Qty          string  `json:"qty"`
+	CreatedAt    string  `json:"created_at"`
+	SettledAt    *string `json:"settled_at,omitempty"`
+}
+
+// SettlementView 是单笔 Fill 的链下/链上结算追踪视图。
+type SettlementView struct {
+	FillID      int64   `json:"fill_id"`
+	Status      string  `json:"status"`
+	TxHash      *string `json:"tx_hash,omitempty"`
+	BlockNumber *int64  `json:"block_number,omitempty"`
+	ConfirmedAt *string `json:"confirmed_at,omitempty"`
+	Settled     bool    `json:"settled"`
 }
 
 // Validate 做基本字段校验（验签前的轻量检查）。
 func (r *OrderRequest) Validate() error {
 	if strings.TrimSpace(r.ClientOrderID) == "" {
 		return errors.New("client_order_id required")
+	}
+	r.TimeInForce = strings.ToUpper(strings.TrimSpace(r.TimeInForce))
+	if r.TimeInForce == "" {
+		r.TimeInForce = string(obtypes.TimeInForceGTC)
+	}
+	if r.TimeInForce != string(obtypes.TimeInForceGTC) && r.TimeInForce != string(obtypes.TimeInForceIOC) {
+		return fmt.Errorf("unsupported time_in_force %q", r.TimeInForce)
 	}
 	if strings.TrimSpace(r.Symbol) == "" {
 		r.Symbol = obtypes.DefaultSymbol
