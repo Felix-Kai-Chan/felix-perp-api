@@ -900,22 +900,117 @@ func TestFormalExecPG_HaltRejectsBeforeClaimAndReserve(t *testing.T) {
 	}
 }
 
-func TestFormalExecPG_IOCRejectedBeforeClaimWithoutState(t *testing.T) {
+// TestFormalExecPG_IOCExecutesAndReleasesRemainder：经签名授权的 IOC 订单应被执行；
+// 余量不挂单，剩余预留释放，不留下孤单/孤仓位。
+func TestFormalExecPG_IOCExecutesAndReleasesRemainder(t *testing.T) {
 	e := newExecEnv(t)
 	key := formalKey(t)
 	addr := execAddr(key)
 	e.fund(t, addr, execTestFund)
-	id := e.id("ioc-reject")
-	req := formalSignedRequest(t, key, id, true, execTestPrice, 100, 1)
-	req.TimeInForce = string(obtypes.TimeInForceIOC)
+	id := e.id("ioc-ok")
+	req := formalSignedRequestTIF(t, key, id, true, execTestPrice, 100, 1, string(obtypes.TimeInForceIOC))
 
-	if _, err := e.entry.PlaceOrder(context.Background(), req); !errors.Is(err, ErrTIFNotAuthorized) {
-		t.Fatalf("want ErrTIFNotAuthorized, got %v", err)
+	if _, err := e.entry.PlaceOrder(context.Background(), req); err != nil {
+		t.Fatalf("signed IOC order must be accepted: %v", err)
 	}
-	if e.orderIDExists(t, id) {
-		t.Fatal("rejected TIF must not create an order row")
+	acc := e.balance(t, addr)
+	status, filled, _ := e.orderRow(t, id)
+	if status != OrderStatusCancelled {
+		t.Fatalf("ioc without liquidity must be cancelled, got %s filled=%s", status, filled)
+	}
+	if filled != "0" {
+		t.Fatalf("ioc without liquidity must not fill, got %s", filled)
 	}
 	if acc := e.balance(t, addr); acc.OrderReserved.Sign() != 0 {
-		t.Fatalf("rejected TIF must not reserve margin, got %s", acc.OrderReserved)
+		t.Fatalf("ioc remainder reserve must be released, got %s", acc.OrderReserved)
 	}
+	if acc.PositionReserved.Sign() != 0 {
+		t.Fatalf("ioc must not leave position margin, got %s", acc.PositionReserved)
+	}
+	if acc.Available.Cmp(acc.Balance) != 0 {
+		t.Fatalf("ioc available must equal balance after release: avail=%s bal=%s", acc.Available, acc.Balance)
+	}
+	_ = status
+}
+
+// TestFormalExecPG_PartialCloseReleasesProportionalMargin 真实业务路径：部分平仓按实际
+// 减少的仓位数量比例释放仓位保证金，连续减仓后完全平仓归零，且四桶 / Ledger / Position
+// 跨表一致。
+func TestFormalExecPG_PartialCloseReleasesProportionalMargin(t *testing.T) {
+	e := newExecEnv(t)
+	ctx := context.Background()
+	keyA, keyB := formalKey(t), formalKey(t)
+	a, b := execAddr(keyA), execAddr(keyB)
+	e.fund(t, a, execTestFund)
+	e.fund(t, b, execTestFund)
+
+	price := big.NewInt(execTestPrice)
+	req := func(qty int64) *big.Int { return margin.RequiredMargin(price, big.NewInt(qty)) }
+
+	// 开仓：A 多 100 / B 空 100，双方 PositionReserved = required(100)。
+	if _, err := e.entry.PlaceOrder(ctx, formalSignedRequest(t, keyA, e.id("pc-open-a"), true, execTestPrice, 100, 1)); err != nil {
+		t.Fatalf("open a: %v", err)
+	}
+	if _, err := e.entry.PlaceOrder(ctx, formalSignedRequest(t, keyB, e.id("pc-open-b"), false, execTestPrice, 100, 2)); err != nil {
+		t.Fatalf("open b: %v", err)
+	}
+	if acc := e.balance(t, a); acc.PositionReserved.Cmp(req(100)) != 0 {
+		t.Fatalf("after open A positionReserved=%s want=%s", acc.PositionReserved, req(100))
+	}
+
+	// 部分平仓 40：A 卖 40 挂单（多头减仓）、B 买 40 吃掉（空头减仓）→ A 多 60，B 空 60。
+	if _, err := e.entry.PlaceOrder(ctx, formalSignedRequest(t, keyA, e.id("pc-red-a"), false, execTestPrice, 40, 3)); err != nil {
+		t.Fatalf("reduce maker a: %v", err)
+	}
+	if _, err := e.entry.PlaceOrder(ctx, formalSignedRequest(t, keyB, e.id("pc-red-b"), true, execTestPrice, 40, 4)); err != nil {
+		t.Fatalf("reduce taker b: %v", err)
+	}
+	// 仓位保证金 = (已持有 required(100) + 平仓单迁入 required(40)) * 剩余 60/100。
+	held := new(big.Int).Add(req(100), req(40))
+	wantAfterPartial := new(big.Int).Div(new(big.Int).Mul(held, big.NewInt(60)), big.NewInt(100))
+	for _, u := range []common.Address{a, b} {
+		acc := e.balance(t, u)
+		if acc.PositionReserved.Cmp(wantAfterPartial) != 0 {
+			t.Fatalf("%s after partial close positionReserved=%s want=%s", u.Hex(), acc.PositionReserved, wantAfterPartial)
+		}
+		if acc.OrderReserved.Sign() != 0 {
+			t.Fatalf("%s after partial close orderReserved must be 0, got %s", u.Hex(), acc.OrderReserved)
+		}
+		if _, _, ok := positionOf(e, u.Hex()); !ok {
+			t.Fatalf("%s position must remain after partial close", u.Hex())
+		}
+	}
+	e.assertUserFinancialConsistency(t, a, "partial-close")
+	e.assertUserFinancialConsistency(t, b, "partial-close")
+
+	// 完全平仓剩余 60：A 卖 60 挂单、B 买 60 吃掉 → 双方归零，仓位保证金全部释放。
+	if _, err := e.entry.PlaceOrder(ctx, formalSignedRequest(t, keyA, e.id("pc-close-a"), false, execTestPrice, 60, 5)); err != nil {
+		t.Fatalf("close maker a: %v", err)
+	}
+	if _, err := e.entry.PlaceOrder(ctx, formalSignedRequest(t, keyB, e.id("pc-close-b"), true, execTestPrice, 60, 6)); err != nil {
+		t.Fatalf("close taker b: %v", err)
+	}
+	for _, u := range []common.Address{a, b} {
+		if side, qty, ok := positionOf(e, u.Hex()); ok {
+			t.Fatalf("%s must be flat, got %s/%s", u.Hex(), side, qty)
+		}
+		acc := e.balance(t, u)
+		if acc.PositionReserved.Sign() != 0 {
+			t.Fatalf("%s after full close positionReserved=%s must be 0", u.Hex(), acc.PositionReserved)
+		}
+		if acc.OrderReserved.Sign() != 0 {
+			t.Fatalf("%s after full close orderReserved=%s must be 0", u.Hex(), acc.OrderReserved)
+		}
+		if acc.Available.Cmp(acc.Balance) != 0 {
+			t.Fatalf("%s after full close available=%s must equal balance=%s", u.Hex(), acc.Available, acc.Balance)
+		}
+		// 迁入的仓位保证金必须被完全释放（无精度残留 / 无重复释放）。
+		movedIn := e.ledgerKindsSum(t, u.Hex(), margin.KindFillToPosition)
+		released := e.ledgerKindsSum(t, u.Hex(), margin.KindReleasePosition)
+		if released.Cmp(movedIn) != 0 {
+			t.Fatalf("%s released=%s must equal migrated=%s", u.Hex(), released, movedIn)
+		}
+	}
+	e.assertUserFinancialConsistency(t, a, "full-close")
+	e.assertUserFinancialConsistency(t, b, "full-close")
 }

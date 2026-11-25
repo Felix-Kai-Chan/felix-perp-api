@@ -42,6 +42,18 @@ type stubMatch struct {
 	after func()
 }
 
+func (m *stubMatch) MatchFOK(taker *obtypes.Order) ([]*obtypes.Fill, bool, error) {
+	m.calls++
+	if m.qty != nil {
+		taker.Qty = new(big.Int).Set(m.qty)
+	}
+	if m.err != nil {
+		return nil, false, m.err
+	}
+	// 默认语义：能完全吃掉。
+	return m.fills, true, nil
+}
+
 func (m *stubMatch) Match(taker *obtypes.Order) ([]*obtypes.Fill, error) {
 	m.calls++
 	if m.qty != nil {
@@ -99,13 +111,26 @@ func unitClaimedOrder() *ClaimedOrder {
 	}
 }
 
-func TestGTCExecution_RejectsUnauthorizedTIF(t *testing.T) {
+func TestGTCExecution_IOCExecutesAndReleasesRemainder(t *testing.T) {
 	order := unitClaimedOrder()
 	order.TIF = obtypes.TimeInForceIOC
-	exec := NewGTCExecution(&stubMargin{}, &stubMatch{}, &stubExecStore{}, nil, nil, nil)
+	st := &stubExecStore{}
+	mb := &stubMargin{}
+	match := &stubMatch{}
+	exec := NewGTCExecution(mb, match, st, nil, nil, nil)
 
-	if _, err := exec.Execute(context.Background(), order); !errors.Is(err, ErrTIFNotAuthorized) {
-		t.Fatalf("want ErrTIFNotAuthorized, got %v", err)
+	res, err := exec.Execute(context.Background(), order)
+	if err != nil {
+		t.Fatalf("IOC execute: %v", err)
+	}
+	if res.Status != ExecutionStatusCancelled {
+		t.Fatalf("want Cancelled, got %+v", res)
+	}
+	if st.commitCall != 1 {
+		t.Fatalf("want 1 cancel commit, got %d", st.commitCall)
+	}
+	if mb.releaseCalls != 1 {
+		t.Fatalf("want 1 full-reserve release, got %d", mb.releaseCalls)
 	}
 }
 

@@ -25,7 +25,7 @@ func TestOrderEntry_RejectsInvalidRequest(t *testing.T) {
 		{"unsupported symbol", func(r *types.OrderRequest) { r.Symbol = "ETH-PERP" }},
 		{"invalid maker", func(r *types.OrderRequest) { r.Maker = "0xnothex" }},
 		{"unparsable nonce", func(r *types.OrderRequest) { r.Nonce = "abc" }},
-		{"unknown tif", func(r *types.OrderRequest) { r.TimeInForce = "FOK" }},
+		{"unknown tif", func(r *types.OrderRequest) { r.TimeInForce = "XYZ" }},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -37,7 +37,7 @@ func TestOrderEntry_RejectsInvalidRequest(t *testing.T) {
 
 			_, err := entry.PlaceOrder(context.Background(), &req)
 			if !errors.Is(err, ErrInvalidRequest) {
-				t.Fatalf("want ErrInvalidRequest, got %v", err)
+				t.Fatalf("want ErrInvalidRequest, got %v (%T)", err, err)
 			}
 			if repo.claimCalled != 0 || exec.calls != 0 {
 				t.Fatalf("invalid request must not claim or execute: claim=%d exec=%d", repo.claimCalled, exec.calls)
@@ -52,20 +52,21 @@ func TestOrderEntry_RejectsInvalidRequest(t *testing.T) {
 }
 
 // TIF 不在 EIP-712 签名范围内：非默认策略必须在 Claim 之前拒绝且不产生任何状态。
-func TestOrderEntry_RejectsUnauthorizedTIF(t *testing.T) {
+// TIF 已纳入 EIP-712 签名载荷：请求 TIF 与签名载荷不一致时验签失败，不产生任何状态。
+func TestOrderEntry_RejectsTamperedTIF(t *testing.T) {
 	key := formalKey(t)
 	req := formalSignedRequest(t, key, "formal-ioc-1", true, formalTestPrice, 10, 1)
-	req.TimeInForce = "IOC"
+	req.TimeInForce = "IOC" // 签名载荷为 GTC，请求改成 IOC，摘要不匹配
 
 	repo := &stubRepo{claimResult: true}
 	exec := &recordingExecutor{}
 	entry := NewOrderEntry(formalVerifier(), repo, &stubFills{}, exec, nil, nil, nil)
 
-	if _, err := entry.PlaceOrder(context.Background(), req); !errors.Is(err, ErrTIFNotAuthorized) {
-		t.Fatalf("want ErrTIFNotAuthorized, got %v", err)
+	if _, err := entry.PlaceOrder(context.Background(), req); !errors.Is(err, ErrSignatureInvalid) {
+		t.Fatalf("want ErrSignatureInvalid for tampered TIF, got %v", err)
 	}
 	if repo.claimCalled != 0 || exec.calls != 0 {
-		t.Fatalf("unauthorized TIF must not claim/execute: claim=%d exec=%d", repo.claimCalled, exec.calls)
+		t.Fatalf("tampered TIF must not claim/execute: claim=%d exec=%d", repo.claimCalled, exec.calls)
 	}
 
 	// 显式 GTC 是签名可授权的默认策略。

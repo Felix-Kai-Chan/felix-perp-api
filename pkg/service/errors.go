@@ -33,6 +33,8 @@ var (
 
 	// ErrExecutionUncertain 执行可能已产生副作用，禁止盲目重试、释放资金或删除订单 Claim。
 	ErrExecutionUncertain = errors.New("order execution outcome uncertain")
+	// ErrDuplicateNonce 同一签名者的 nonce 已被其它订单占用（签名重放）。
+	ErrDuplicateNonce = errors.New("nonce already used")
 	// ErrCancelReleasePending 撤单业务事实已持久化，但剩余保证金释放尚未完成；可幂等重试释放。
 	ErrCancelReleasePending = errors.New("order cancelled but margin release pending")
 	// ErrOrderInProgress 表示另一个请求已成功 Claim，执行阶段尚未终结。

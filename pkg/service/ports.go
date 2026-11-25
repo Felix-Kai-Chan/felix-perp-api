@@ -29,6 +29,8 @@ type OrderRepository interface {
 	Claim(ctx context.Context, order *ClaimedOrder) (claimed bool, err error)
 	Load(ctx context.Context, id string) (StoredOrder, bool, error)
 	LoadSignature(ctx context.Context, id string) (StoredSignature, bool, error)
+	// NonceUsed 判断 (maker, nonce) 是否已被其它订单签名占用，用于 Nonce 重放防护。
+	NonceUsed(ctx context.Context, maker, nonce, excludeOrderID string) (bool, error)
 	EnsureSignature(ctx context.Context, order *ClaimedOrder) error
 	ReleaseClaim(ctx context.Context, id string) (released bool, err error)
 	FinalizeClaim(ctx context.Context, id, status string) error

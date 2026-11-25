@@ -320,26 +320,29 @@ func TestOrderEntryPG_ExecutionNotReadyLeavesNoState(t *testing.T) {
 	}
 }
 
-func TestOrderEntryPG_UnauthorizedTIFLeavesNoState(t *testing.T) {
+// TestOrderEntryPG_TamperedTIFIsRejected：TIF 已纳入 EIP-712 签名载荷，签名后改写 TIF
+// 会导致验签失败，不留下订单或签名记录。
+func TestOrderEntryPG_TamperedTIFIsRejected(t *testing.T) {
 	env := newFormalPGEnv(t)
 	key := formalKey(t)
 	id := env.id("ioc-1")
+	// 先按 GTC 签名，再把请求 TIF 改成 IOC：摘要已被篡改，验签必须拒绝。
 	req := formalSignedRequest(t, key, id, true, formalTestPrice, 10, 1)
 	req.TimeInForce = "IOC"
 
 	exec := &recordingExecutor{}
 	entry := NewOrderEntry(formalVerifier(), env.repo, env.query, exec, nil, nil, nil)
-	if _, err := entry.PlaceOrder(context.Background(), req); !errors.Is(err, ErrTIFNotAuthorized) {
-		t.Fatalf("want ErrTIFNotAuthorized, got %v", err)
+	if _, err := entry.PlaceOrder(context.Background(), req); !errors.Is(err, ErrSignatureInvalid) {
+		t.Fatalf("want ErrSignatureInvalid for tampered TIF, got %v", err)
 	}
 	if c := env.countRows(t, "orders", "id", id); c != 0 {
-		t.Fatalf("rejected TIF must not create order rows, got %d", c)
+		t.Fatalf("tampered TIF must not create order rows, got %d", c)
 	}
 	if c := env.countRows(t, "order_signatures", "id", id); c != 0 {
-		t.Fatalf("rejected TIF must not create signature rows, got %d", c)
+		t.Fatalf("tampered TIF must not create signature rows, got %d", c)
 	}
 	if exec.calls != 0 {
-		t.Fatalf("rejected TIF must not execute, got %d", exec.calls)
+		t.Fatalf("tampered TIF must not execute, got %d", exec.calls)
 	}
 }
 

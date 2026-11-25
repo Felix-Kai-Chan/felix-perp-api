@@ -675,6 +675,47 @@ func (m *Manager) OnFill(ctx context.Context, tx *sql.Tx, fillID int64, makerOrd
 	return nil
 }
 
+// OnPositionChange 在 Position 与 Fill applied 标记的同一事务内释放平仓保证金。
+// closeQty 是本 Fill 实际减少的仓位数量（不是订单请求量）；按 current position_margin
+// 与 oldQty 的比例计算，完全平仓时释放全部余额，避免多次整除残留。
+func (m *Manager) OnPositionChange(ctx context.Context, tx *sql.Tx, fillID int64, user, symbol string, oldQty, closeQty *big.Int) error {
+	if oldQty == nil || closeQty == nil || oldQty.Sign() <= 0 || closeQty.Sign() <= 0 {
+		return nil
+	}
+	if closeQty.Cmp(oldQty) > 0 {
+		closeQty = new(big.Int).Set(oldQty)
+	}
+	refID := "fill:" + strconv.FormatInt(fillID, 10)
+	idemKey := fmt.Sprintf(IdemReleasePos, user, refID)
+	exists, err := m.ledgerKeyExists(ctx, tx, idemKey)
+	if err != nil || exists {
+		return err
+	}
+
+	if symbol == "" {
+		symbol = DefaultSymbol
+	}
+	var reservedStr string
+	if err := tx.QueryRowContext(ctx, `
+		SELECT reserved_amount FROM position_margin
+		WHERE user_addr=$1 AND symbol=$2 FOR UPDATE`, user, symbol).Scan(&reservedStr); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	reserved := parseBigOrZeroStr(reservedStr)
+	release := new(big.Int).Set(reserved)
+	if closeQty.Cmp(oldQty) < 0 {
+		release.Mul(reserved, closeQty)
+		release.Div(release, oldQty)
+	}
+	if release.Sign() <= 0 {
+		return nil
+	}
+	return m.releasePositionTx(ctx, tx, user, symbol, release, refID)
+}
+
 // Compile-time interface check: Manager implements store.FillMarginHook.
 var _ interface {
 	OnFill(context.Context, *sql.Tx, int64, string, string, string) error

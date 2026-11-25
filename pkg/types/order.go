@@ -104,7 +104,9 @@ func (r *OrderRequest) Validate() error {
 	if r.TimeInForce == "" {
 		r.TimeInForce = string(obtypes.TimeInForceGTC)
 	}
-	if r.TimeInForce != string(obtypes.TimeInForceGTC) && r.TimeInForce != string(obtypes.TimeInForceIOC) {
+	switch r.TimeInForce {
+	case string(obtypes.TimeInForceGTC), string(obtypes.TimeInForceIOC), string(obtypes.TimeInForceFOK):
+	default:
 		return fmt.Errorf("unsupported time_in_force %q", r.TimeInForce)
 	}
 	if strings.TrimSpace(r.Symbol) == "" {
@@ -166,17 +168,18 @@ func (r *OrderRequest) ToSignedOrder() (*auth.SignedOrder, error) {
 	}
 
 	return &auth.SignedOrder{
-		Maker:      common.HexToAddress(r.Maker),
-		Taker:      common.HexToAddress(r.Taker),
-		BaseToken:  common.HexToAddress(r.BaseToken),
-		QuoteToken: common.HexToAddress(r.QuoteToken),
-		IsLong:     r.IsLong,
-		Price:      price,
-		Qty:        qty,
-		Nonce:      nonce,
-		Expiry:     big.NewInt(r.Expiry),
-		FeeRate:    feeRate,
-		Signature:  sig,
+		Maker:       common.HexToAddress(r.Maker),
+		Taker:       common.HexToAddress(r.Taker),
+		BaseToken:   common.HexToAddress(r.BaseToken),
+		QuoteToken:  common.HexToAddress(r.QuoteToken),
+		IsLong:      r.IsLong,
+		Price:       price,
+		Qty:         qty,
+		Nonce:       nonce,
+		Expiry:      big.NewInt(r.Expiry),
+		FeeRate:     feeRate,
+		TimeInForce: tifCode(r.TimeInForce),
+		Signature:   sig,
 	}, nil
 }
 
@@ -187,4 +190,17 @@ func parseHexSig(s string) ([]byte, error) {
 		return nil, fmt.Errorf("signature must be 65 bytes (130 hex chars), got %d", len(s))
 	}
 	return common.Hex2Bytes(s), nil
+}
+
+// tifCode 把请求中的 TIF 字符串映射为签名载荷中的枚举码：
+// 0=GTC, 1=IOC, 2=FOK。调用前已由 Validate 限定为三种之一。
+func tifCode(tif string) uint8 {
+	switch tif {
+	case string(obtypes.TimeInForceIOC):
+		return 1
+	case string(obtypes.TimeInForceFOK):
+		return 2
+	default:
+		return 0
+	}
 }

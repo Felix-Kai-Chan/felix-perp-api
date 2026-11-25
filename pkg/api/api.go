@@ -384,12 +384,17 @@ func (s *Server) handleMargin(w http.ResponseWriter, r *http.Request) {
 		if p == nil || p.Qty == nil || p.Qty.Sign() == 0 {
 			continue
 		}
-		res := obmargin.Compute(obmargin.Position{
+		res, cerr := obmargin.ComputeChecked(obmargin.Position{
 			UserAddr: p.User,
 			Side:     p.Side.String(),
 			Qty:      p.Qty,
 			AvgPrice: p.AvgPrice,
 		}, markPrice)
+		if cerr != nil {
+			// Mark Price 在进入计算前已校验；此处再兜底拒绝，绝不以异常价格产出 PnL/强平结论。
+			http.Error(w, "margin unavailable: "+cerr.Error(), http.StatusServiceUnavailable)
+			return
+		}
 
 		ratioFloat, _ := strconv.ParseFloat(res.MarginRatio.String(), 64)
 		ratioFloat /= float64(obmargin.WAN)

@@ -51,6 +51,7 @@ type StoredSignature struct {
 	Qty    string
 	Nonce  string
 	Expiry int64
+	Tif    uint8
 }
 
 // OrderEntry 是正式 Service 的订单入口：参数校验 → 验签 → TIF 授权检查 → 订单 ID Claim
@@ -95,11 +96,6 @@ func (e *OrderEntry) PlaceOrder(ctx context.Context, req *types.OrderRequest) (*
 		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
 
-	// TIF 未被签名授权：必须在 Claim 之前拒绝，避免任何业务状态被创建。
-	if err := authorizedTimeInForce(cmd.TimeInForce); err != nil {
-		return nil, err
-	}
-
 	if e.gate != nil {
 		if err := e.gate.AllowNewOrder(ctx); err != nil {
 			return nil, err
@@ -115,6 +111,14 @@ func (e *OrderEntry) PlaceOrder(ctx context.Context, req *types.OrderRequest) (*
 		return nil, fmt.Errorf("%w: %v", ErrSignatureInvalid, err)
 	}
 
+	// TIF 已包含在签名载荷内：执行策略只能来自被签名的字段，且必须与请求一致。
+	// 任何签名后修改 TIF 的尝试都会在上面的验签阶段失败；此处再做一次显式一致性检查，
+	// 并在 Claim 之前拒绝非法策略，确保不创建任何业务状态。
+	tif, err := authorizedTimeInForce(signed.TimeInForce, cmd.TimeInForce)
+	if err != nil {
+		return nil, err
+	}
+
 	order := &ClaimedOrder{
 		ID:         cmd.ClientOrderID,
 		Maker:      recovered,
@@ -127,7 +131,7 @@ func (e *OrderEntry) PlaceOrder(ctx context.Context, req *types.OrderRequest) (*
 		Nonce:      signed.Nonce,
 		Expiry:     signed.Expiry.Int64(),
 		Symbol:     cmd.Symbol,
-		TIF:        obtypes.TimeInForce(cmd.TimeInForce),
+		TIF:        tif,
 		FeeRate:    signed.FeeRate,
 		Signature:  signed.Signature,
 	}
@@ -136,6 +140,15 @@ func (e *OrderEntry) PlaceOrder(ctx context.Context, req *types.OrderRequest) (*
 		if err := e.risk.Check(ctx, order); err != nil {
 			return nil, err
 		}
+	}
+
+	// Nonce 重放防护：同一签名者的 nonce 只能产生一个订单（不同订单 ID 复用同一 nonce 视为重放）。
+	used, err := e.repo.NonceUsed(ctx, recovered.Hex(), signed.Nonce.String(), order.ID)
+	if err != nil {
+		return nil, fmt.Errorf("check nonce replay: %w", err)
+	}
+	if used {
+		return nil, fmt.Errorf("%w: maker=%s nonce=%s", ErrDuplicateNonce, recovered.Hex(), signed.Nonce.String())
 	}
 
 	claimed, err := e.repo.Claim(ctx, order)
@@ -248,6 +261,10 @@ func storedSignatureMatches(sig StoredSignature, order *ClaimedOrder) bool {
 		return false
 	}
 	if sig.IsLong != order.IsLong {
+		return false
+	}
+	// TIF 已进入签名载荷：同一订单 ID 的签名内容必须一致（含 TIF）。
+	if sig.Tif != uint8(tifCode(order.TIF)) {
 		return false
 	}
 	if sig.Expiry != order.Expiry {

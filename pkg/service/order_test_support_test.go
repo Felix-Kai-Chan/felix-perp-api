@@ -13,6 +13,7 @@ import (
 	"felix-perp-engine/pkg/signing"
 	"github.com/chantrumps/felix-perp-api/pkg/auth"
 	"github.com/chantrumps/felix-perp-api/pkg/types"
+	obtypes "github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/types"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 )
@@ -80,6 +81,100 @@ func formalSignedRequestWithExpiry(t *testing.T, key *ecdsa.PrivateKey, clientID
 	}
 }
 
+// formalSignedRequestTIF 按指定 TIF 签名订单（TIF 已纳入 EIP-712 载荷）。
+func formalSignedRequestTIF(t *testing.T, key *ecdsa.PrivateKey, clientID string, isLong bool, price, qty, nonce int64, tif string) *types.OrderRequest {
+	t.Helper()
+	maker := crypto.PubkeyToAddress(key.PublicKey)
+	code := int64(0)
+	switch tif {
+	case "IOC":
+		code = 1
+	case "FOK":
+		code = 2
+	}
+	expiry := time.Now().Add(time.Hour).Unix()
+	o := &signing.Order{
+		Maker:       maker,
+		Taker:       common.Address{},
+		BaseToken:   formalBaseToken,
+		QuoteToken:  formalQuoteTok,
+		IsLong:      isLong,
+		Price:       big.NewInt(price),
+		Qty:         big.NewInt(qty),
+		Nonce:       big.NewInt(nonce),
+		Expiry:      big.NewInt(expiry),
+		FeeRate:     big.NewInt(0),
+		TimeInForce: big.NewInt(code),
+	}
+	sig, err := signing.SignOrder(o, key, formalChainID, formalDexAddr)
+	if err != nil {
+		t.Fatalf("sign order: %v", err)
+	}
+	return &types.OrderRequest{
+		ClientOrderID: clientID,
+		Symbol:        "BTC-PERP",
+		Maker:         maker.Hex(),
+		Taker:         common.Address{}.Hex(),
+		BaseToken:     formalBaseToken.Hex(),
+		QuoteToken:    formalQuoteTok.Hex(),
+		IsLong:        isLong,
+		Price:         strconv.FormatInt(price, 10),
+		Qty:           strconv.FormatInt(qty, 10),
+		Nonce:         strconv.FormatInt(nonce, 10),
+		Expiry:        expiry,
+		FeeRate:       "0",
+		TimeInForce:   tif,
+		Signature:     "0x" + common.Bytes2Hex(sig),
+	}
+}
+
+// formalSignedTIFRequest 以指定 TIF 签署订单（TIF 已纳入 EIP-712 签名载荷）。
+func formalSignedTIFRequest(t *testing.T, key *ecdsa.PrivateKey, clientID string, isLong bool, price, qty, nonce int64, tif obtypes.TimeInForce) *types.OrderRequest {
+	t.Helper()
+	expiry := time.Now().Add(time.Hour).Unix()
+	maker := crypto.PubkeyToAddress(key.PublicKey)
+	code := big.NewInt(0)
+	switch tif {
+	case obtypes.TimeInForceIOC:
+		code = big.NewInt(1)
+	case obtypes.TimeInForceFOK:
+		code = big.NewInt(2)
+	}
+	o := &signing.Order{
+		Maker:       maker,
+		Taker:       common.Address{},
+		BaseToken:   formalBaseToken,
+		QuoteToken:  formalQuoteTok,
+		IsLong:      isLong,
+		Price:       big.NewInt(price),
+		Qty:         big.NewInt(qty),
+		Nonce:       big.NewInt(nonce),
+		Expiry:      big.NewInt(expiry),
+		FeeRate:     big.NewInt(0),
+		TimeInForce: code,
+	}
+	sig, err := signing.SignOrder(o, key, formalChainID, formalDexAddr)
+	if err != nil {
+		t.Fatalf("sign order: %v", err)
+	}
+	return &types.OrderRequest{
+		ClientOrderID: clientID,
+		Symbol:        "BTC-PERP",
+		Maker:         maker.Hex(),
+		Taker:         common.Address{}.Hex(),
+		BaseToken:     formalBaseToken.Hex(),
+		QuoteToken:    formalQuoteTok.Hex(),
+		IsLong:        isLong,
+		Price:         strconv.FormatInt(price, 10),
+		Qty:           strconv.FormatInt(qty, 10),
+		Nonce:         strconv.FormatInt(nonce, 10),
+		Expiry:        expiry,
+		FeeRate:       "0",
+		TimeInForce:   string(tif),
+		Signature:     "0x" + common.Bytes2Hex(sig),
+	}
+}
+
 func formalVerifier() *auth.Verifier {
 	return auth.NewVerifier(formalChainID, formalDexAddr)
 }
@@ -128,6 +223,8 @@ type stubRepo struct {
 	lastClaimed     *ClaimedOrder
 	fillCount       int
 	appliedCount    int
+	nonceUsed       bool
+	nonceErr        error
 }
 
 func (r *stubRepo) Claim(ctx context.Context, o *ClaimedOrder) (bool, error) {
@@ -185,6 +282,10 @@ func (r *stubRepo) ReleaseClaim(ctx context.Context, id string) (bool, error) {
 func (r *stubRepo) LoadCancel(ctx context.Context, id string) (StoredOrder, bool, error) {
 	atomic.AddInt32(&r.loadCalled, 1)
 	return r.Load(ctx, id)
+}
+
+func (r *stubRepo) NonceUsed(ctx context.Context, maker, nonce, excludeOrderID string) (bool, error) {
+	return r.nonceUsed, r.nonceErr
 }
 
 func (r *stubRepo) FillStats(ctx context.Context, orderID string) (FillStats, error) {

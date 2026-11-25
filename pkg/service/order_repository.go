@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 
+	obtypes "github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/types"
 	"github.com/ethereum/go-ethereum/common"
 )
 
@@ -73,9 +75,9 @@ func (r *pgOrderRepository) Load(ctx context.Context, id string) (StoredOrder, b
 func (r *pgOrderRepository) LoadSignature(ctx context.Context, id string) (StoredSignature, bool, error) {
 	var rec StoredSignature
 	err := r.db.QueryRowContext(ctx, `
-		SELECT maker, is_long, price, qty, nonce, expiry
+		SELECT maker, is_long, price, qty, nonce, expiry, COALESCE(tif,'0')
 		FROM order_signatures WHERE id=$1`, id).
-		Scan(&rec.Maker, &rec.IsLong, &rec.Price, &rec.Qty, &rec.Nonce, &rec.Expiry)
+		Scan(&rec.Maker, &rec.IsLong, &rec.Price, &rec.Qty, &rec.Nonce, &rec.Expiry, &rec.Tif)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return StoredSignature{}, false, nil
@@ -85,12 +87,25 @@ func (r *pgOrderRepository) LoadSignature(ctx context.Context, id string) (Store
 	return rec, true, nil
 }
 
+// NonceUsed 查询同一 maker 的 nonce 是否已被其它订单占用。
+// order_signatures 上有 UNIQUE(maker, nonce) 索引兜底并发；
+// 这里的查询用于在 Claim 之前给出确定的业务错误。
+func (r *pgOrderRepository) NonceUsed(ctx context.Context, maker, nonce, excludeOrderID string) (bool, error) {
+	var used bool
+	if err := r.db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM order_signatures WHERE maker=$1 AND nonce=$2 AND id<>$3)`,
+		maker, nonce, excludeOrderID).Scan(&used); err != nil {
+		return false, err
+	}
+	return used, nil
+}
+
 // EnsureSignature 在参数已确认一致时补齐缺失的签名记录（不覆盖既有记录）。
 func (r *pgOrderRepository) EnsureSignature(ctx context.Context, o *ClaimedOrder) error {
 	_, err := r.db.ExecContext(ctx, insertSignatureSQL,
 		o.ID, o.Maker.Hex(), o.Taker.Hex(), tokenHex(o, true), tokenHex(o, false),
 		o.IsLong, o.Price.String(), o.Qty.String(), o.Nonce.String(), o.Expiry,
-		o.FeeRate.String(), signatureHex(o.Signature))
+		o.FeeRate.String(), strconv.Itoa(tifCode(o.TIF)), signatureHex(o.Signature))
 	return err
 }
 
@@ -144,20 +159,31 @@ func (r *pgOrderRepository) ReleaseClaim(ctx context.Context, id string) (bool, 
 
 const insertSignatureSQL = `
 	INSERT INTO order_signatures
-		(id, maker, taker, base_token, quote_token, is_long, price, qty, nonce, expiry, fee_rate, signature)
-	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		(id, maker, taker, base_token, quote_token, is_long, price, qty, nonce, expiry, fee_rate, tif, signature)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
 	ON CONFLICT (id) DO NOTHING`
 
 func insertSignatureTx(ctx context.Context, tx *sql.Tx, o *ClaimedOrder) error {
 	_, err := tx.ExecContext(ctx, insertSignatureSQL,
 		o.ID, o.Maker.Hex(), o.Taker.Hex(), tokenHex(o, true), tokenHex(o, false),
 		o.IsLong, o.Price.String(), o.Qty.String(), o.Nonce.String(), o.Expiry,
-		o.FeeRate.String(), signatureHex(o.Signature))
+		o.FeeRate.String(), strconv.Itoa(tifCode(o.TIF)), signatureHex(o.Signature))
 	return err
 }
 
 // tokenHex 返回 base/quote token 地址字符串。ClaimedOrder 未携带 token 时落空地址，
 // 与历史签名记录口径保持可比较（同一订单 ID 的参数比较不依赖 token）。
+func tifCode(tif obtypes.TimeInForce) int {
+	switch tif {
+	case obtypes.TimeInForceIOC:
+		return 1
+	case obtypes.TimeInForceFOK:
+		return 2
+	default:
+		return 0
+	}
+}
+
 func tokenHex(o *ClaimedOrder, base bool) string {
 	if base {
 		return o.BaseToken.Hex()

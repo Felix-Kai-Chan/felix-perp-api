@@ -474,3 +474,261 @@ func idemDeposit(user string) string            { return "deposit:" + user }
 func idemReserve(orderID string) string         { return "reserve:" + orderID }
 func idemFill(orderID, fillIndex string) string { return "fill:" + orderID + ":" + fillIndex }
 func idemCancel(orderID string) string          { return "cancel:" + orderID }
+
+// ---------- 平仓保证金释放（Position Margin Release） ----------
+
+// releasePositionMargin 在独立事务内调用 OnPositionChange（与 Fill 投影同语义）。
+func releasePositionMargin(m *Manager, fillID int64, user string, oldQty, closeQty *big.Int) error {
+	ctx := context.Background()
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := m.OnPositionChange(ctx, tx, fillID, user, DefaultSymbol, oldQty, closeQty); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func releaseLedgerRows(t *testing.T, m *Manager, user string) []LedgerEntry {
+	t.Helper()
+	entries, err := m.Ledger(context.Background(), user, 100)
+	if err != nil {
+		t.Fatalf("ledger: %v", err)
+	}
+	var out []LedgerEntry
+	for _, e := range entries {
+		if e.Kind == KindReleasePosition {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// openFilledPosition 充值、预留并全成交，使 PositionReserved 等于 required。返回 required。
+func openFilledPosition(t *testing.T, m *Manager, user, orderID string) *big.Int {
+	t.Helper()
+	ctx := context.Background()
+	if err := m.Deposit(ctx, user, testFund, idemDeposit(user)); err != nil {
+		t.Fatalf("deposit: %v", err)
+	}
+	required := RequiredMargin(testPrice, testQty)
+	if err := m.Reserve(ctx, user, orderID, required, testQty, idemReserve(orderID)); err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	fillWithRatio(t, m, orderID, "0", testQty)
+	assertBuckets(t, mustBalance(t, m, user), testFund, big.NewInt(0), required)
+	return required
+}
+
+// TestPositionRelease_PartialProportional —— 部分平仓按实际减少数量比例释放。
+func TestPositionRelease_PartialProportional(t *testing.T) {
+	m := newTestManager(t)
+	defer m.Close()
+	user := marginTestUser
+	required := openFilledPosition(t, m, user, "pos-partial")
+
+	closed := new(big.Int).Div(new(big.Int).Mul(testQty, big.NewInt(40)), big.NewInt(100)) // 40%
+	if err := releasePositionMargin(m, 101, user, testQty, closed); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	wantReleased := new(big.Int).Div(new(big.Int).Mul(required, closed), testQty)
+	wantPos := new(big.Int).Sub(required, wantReleased)
+	assertBuckets(t, mustBalance(t, m, user), testFund, big.NewInt(0), wantPos)
+
+	rows := releaseLedgerRows(t, m, user)
+	if len(rows) != 1 || rows[0].Amount.Cmp(wantReleased) != 0 {
+		t.Fatalf("expect 1 release ledger row of %s, got %+v", wantReleased, rows)
+	}
+	posRes, err := m.PositionReserved(context.Background(), user, DefaultSymbol)
+	if err != nil {
+		t.Fatalf("position reserved: %v", err)
+	}
+	if posRes.Cmp(wantPos) != 0 {
+		t.Fatalf("position_margin=%s want=%s", posRes, wantPos)
+	}
+}
+
+// TestPositionRelease_FullCloseReleasesAll —— 完全平仓释放该仓位全部保证金。
+func TestPositionRelease_FullCloseReleasesAll(t *testing.T) {
+	m := newTestManager(t)
+	defer m.Close()
+	user := marginTestUser
+	required := openFilledPosition(t, m, user, "pos-full")
+
+	if err := releasePositionMargin(m, 102, user, testQty, testQty); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	assertBuckets(t, mustBalance(t, m, user), testFund, big.NewInt(0), big.NewInt(0))
+	if rows := releaseLedgerRows(t, m, user); len(rows) != 1 || rows[0].Amount.Cmp(required) != 0 {
+		t.Fatalf("expect single release of %s, got %+v", required, rows)
+	}
+}
+
+// TestPositionRelease_SequentialNoDust —— 连续部分平仓后收尾，最终归零且无精度残留。
+func TestPositionRelease_SequentialNoDust(t *testing.T) {
+	m := newTestManager(t)
+	defer m.Close()
+	user := marginTestUser
+	required := openFilledPosition(t, m, user, "pos-seq")
+
+	// 30% + 30% + 剩余 40%，每步都以「当前剩余仓位」为基数，模拟真实连续减仓。
+	steps := []struct {
+		old, closed *big.Int
+	}{
+		{new(big.Int).Set(testQty), new(big.Int).Div(new(big.Int).Mul(testQty, big.NewInt(30)), big.NewInt(100))},
+		{new(big.Int).Div(new(big.Int).Mul(testQty, big.NewInt(70)), big.NewInt(100)), new(big.Int).Div(new(big.Int).Mul(testQty, big.NewInt(30)), big.NewInt(100))},
+	}
+	for i, s := range steps {
+		if err := releasePositionMargin(m, int64(200+i), user, s.old, s.closed); err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+	}
+	remainingQty := new(big.Int).Sub(testQty, new(big.Int).Add(steps[0].closed, steps[1].closed))
+	if err := releasePositionMargin(m, 300, user, remainingQty, remainingQty); err != nil {
+		t.Fatalf("final close: %v", err)
+	}
+
+	acc := mustBalance(t, m, user)
+	assertBuckets(t, acc, testFund, big.NewInt(0), big.NewInt(0))
+
+	total := big.NewInt(0)
+	for _, r := range releaseLedgerRows(t, m, user) {
+		total.Add(total, r.Amount)
+	}
+	if total.Cmp(required) != 0 {
+		t.Fatalf("cumulative released=%s want=%s (dust left)", total, required)
+	}
+}
+
+// TestPositionRelease_IdempotentSameFill —— 同一 Fill 重复投影不重复释放。
+func TestPositionRelease_IdempotentSameFill(t *testing.T) {
+	m := newTestManager(t)
+	defer m.Close()
+	user := marginTestUser
+	required := openFilledPosition(t, m, user, "pos-idem")
+
+	if err := releasePositionMargin(m, 400, user, testQty, testQty); err != nil {
+		t.Fatalf("first release: %v", err)
+	}
+	after := mustBalance(t, m, user)
+	if err := releasePositionMargin(m, 400, user, testQty, testQty); err != nil {
+		t.Fatalf("duplicate release must be idempotent: %v", err)
+	}
+	again := mustBalance(t, m, user)
+	if after.PositionReserved.Cmp(again.PositionReserved) != 0 || after.Available.Cmp(again.Available) != 0 {
+		t.Fatalf("duplicate release changed buckets: before=%+v after=%+v", after, again)
+	}
+	if rows := releaseLedgerRows(t, m, user); len(rows) != 1 {
+		t.Fatalf("duplicate release wrote extra ledger rows: %d", len(rows))
+	}
+	_ = required
+}
+
+// TestPositionRelease_ConcurrentSameFill —— 同一 Fill 并发投影只释放一次。
+func TestPositionRelease_ConcurrentSameFill(t *testing.T) {
+	m := newTestManager(t)
+	defer m.Close()
+	user := marginTestUser
+	required := openFilledPosition(t, m, user, "pos-conc")
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := releasePositionMargin(m, 500, user, testQty, testQty); err != nil {
+				t.Logf("concurrent release attempt: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	assertBuckets(t, mustBalance(t, m, user), testFund, big.NewInt(0), big.NewInt(0))
+	rows := releaseLedgerRows(t, m, user)
+	if len(rows) != 1 || rows[0].Amount.Cmp(required) != 0 {
+		t.Fatalf("concurrent duplicate must release exactly once: %+v", rows)
+	}
+}
+
+// TestPositionRelease_OverCloseClamped —— 平仓数量超过持仓时不得超额释放。
+func TestPositionRelease_OverCloseClamped(t *testing.T) {
+	m := newTestManager(t)
+	defer m.Close()
+	user := marginTestUser
+	required := openFilledPosition(t, m, user, "pos-over")
+
+	over := new(big.Int).Mul(testQty, big.NewInt(3))
+	if err := releasePositionMargin(m, 600, user, testQty, over); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	assertBuckets(t, mustBalance(t, m, user), testFund, big.NewInt(0), big.NewInt(0))
+	if rows := releaseLedgerRows(t, m, user); len(rows) != 1 || rows[0].Amount.Cmp(required) != 0 {
+		t.Fatalf("over-close must clamp to held %s, got %+v", required, rows)
+	}
+}
+
+// TestPositionRelease_RollbackOnTxFailure —— 事务失败时 Position/Margin/Ledger 全部回滚。
+func TestPositionRelease_RollbackOnTxFailure(t *testing.T) {
+	m := newTestManager(t)
+	defer m.Close()
+	ctx := context.Background()
+	user := marginTestUser
+	required := openFilledPosition(t, m, user, "pos-rollback")
+
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if err := m.OnPositionChange(ctx, tx, 700, user, DefaultSymbol, testQty, testQty); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("release in tx: %v", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+
+	assertBuckets(t, mustBalance(t, m, user), testFund, big.NewInt(0), required)
+	if rows := releaseLedgerRows(t, m, user); len(rows) != 0 {
+		t.Fatalf("rolled back release must not leave ledger rows: %+v", rows)
+	}
+}
+
+// TestPositionRelease_UserIsolation —— 只释放该用户该仓位的保证金。
+func TestPositionRelease_UserIsolation(t *testing.T) {
+	m := newTestManager(t)
+	defer m.Close()
+	ctx := context.Background()
+	other := "0xdddddddddddddddddddddddddddddddddddddddd"
+	for _, q := range []string{
+		`DELETE FROM margin_ledger WHERE user_addr=$1`,
+		`DELETE FROM margin_reservations WHERE user_addr=$1`,
+		`DELETE FROM position_margin WHERE user_addr=$1`,
+		`DELETE FROM account_margin WHERE user_addr=$1`,
+	} {
+		if _, err := m.db.ExecContext(ctx, q, other); err != nil {
+			t.Fatalf("clean other: %v", err)
+		}
+	}
+	t.Cleanup(func() {
+		for _, q := range []string{
+			`DELETE FROM margin_ledger WHERE user_addr=$1`,
+			`DELETE FROM margin_reservations WHERE user_addr=$1`,
+			`DELETE FROM position_margin WHERE user_addr=$1`,
+			`DELETE FROM account_margin WHERE user_addr=$1`,
+		} {
+			_, _ = m.db.ExecContext(context.Background(), q, other)
+		}
+	})
+
+	mine := openFilledPosition(t, m, marginTestUser, "pos-iso-mine")
+	theirs := openFilledPosition(t, m, other, "pos-iso-theirs")
+
+	if err := releasePositionMargin(m, 800, marginTestUser, testQty, testQty); err != nil {
+		t.Fatalf("release mine: %v", err)
+	}
+	assertBuckets(t, mustBalance(t, m, marginTestUser), testFund, big.NewInt(0), big.NewInt(0))
+	assertBuckets(t, mustBalance(t, m, other), testFund, big.NewInt(0), theirs)
+	_ = mine
+}

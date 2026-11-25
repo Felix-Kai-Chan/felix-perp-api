@@ -32,7 +32,9 @@ type SignedOrder struct {
 	Nonce      *big.Int
 	Expiry     *big.Int
 	FeeRate    *big.Int
-	Signature  []byte
+	// TimeInForce：0=GTC, 1=IOC, 2=FOK。与 EIP-712 签名载荷同步，防止 TIF 替换。
+	TimeInForce uint8
+	Signature   []byte
 }
 
 // 业务错误，可被上层映射成 HTTP 状态码。
@@ -98,16 +100,17 @@ func (v *Verifier) Verify(order *SignedOrder) (common.Address, error) {
 
 func (v *Verifier) toSigningOrder(o *SignedOrder) *signing.Order {
 	return &signing.Order{
-		Maker:      o.Maker,
-		Taker:      o.Taker,
-		BaseToken:  o.BaseToken,
-		QuoteToken: o.QuoteToken,
-		IsLong:     o.IsLong,
-		Price:      o.Price,
-		Qty:        o.Qty,
-		Nonce:      o.Nonce,
-		Expiry:     o.Expiry,
-		FeeRate:    o.FeeRate,
+		Maker:       o.Maker,
+		Taker:       o.Taker,
+		BaseToken:   o.BaseToken,
+		QuoteToken:  o.QuoteToken,
+		IsLong:      o.IsLong,
+		Price:       o.Price,
+		Qty:         o.Qty,
+		Nonce:       o.Nonce,
+		Expiry:      o.Expiry,
+		FeeRate:     o.FeeRate,
+		TimeInForce: big.NewInt(int64(o.TimeInForce)),
 	}
 }
 
