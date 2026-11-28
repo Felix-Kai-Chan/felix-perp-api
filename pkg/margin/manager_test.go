@@ -732,3 +732,112 @@ func TestPositionRelease_UserIsolation(t *testing.T) {
 	assertBuckets(t, mustBalance(t, m, other), testFund, big.NewInt(0), theirs)
 	_ = mine
 }
+
+// ---------- 统一精度 USDT 1e18 验收场景（B 阶段） ----------
+
+var (
+	// 50,300.00 USDT（1e8 价格口径）。
+	scenarioPrice = big.NewInt(5_030_000_000_000)
+	// 0.1 张 / 1 张（1e8 数量口径）。
+	scenarioQty01 = big.NewInt(10_000_000)
+	scenarioQty1  = big.NewInt(100_000_000)
+)
+
+// usdt18 构造以 1e18 为单位的账本金额。
+func usdt18(whole int64) *big.Int {
+	return new(big.Int).Mul(big.NewInt(whole), big.NewInt(1_000_000_000_000_000_000))
+}
+
+// 场景 1：0.1 张 @ 50,300，10x → Notional 5,030 USDT、IM 503 USDT（1e18 记账 503e18）。
+func TestPrecision_Scenario1_TenthContract(t *testing.T) {
+	notional := new(big.Int).Mul(scenarioQty01, scenarioPrice)
+	notional.Mul(notional, big.NewInt(USDTScale))
+	if notional.Cmp(usdt18(5030)) != 0 {
+		t.Fatalf("notional=%s want %s (5030 USDT @1e18)", notional, usdt18(5030))
+	}
+	got := RequiredMargin(scenarioPrice, scenarioQty01)
+	if got.Cmp(usdt18(503)) != 0 {
+		t.Fatalf("required=%s want %s (503 USDT @1e18)", got, usdt18(503))
+	}
+	// margin_per_qty 必须整除无截断：amount/orderQty == price*USDTScale/Leverage。
+	perQty := new(big.Int).Div(got, scenarioQty01)
+	wantPerQty := new(big.Int).Div(new(big.Int).Mul(scenarioPrice, big.NewInt(USDTScale)), big.NewInt(Leverage))
+	if perQty.Cmp(wantPerQty) != 0 {
+		t.Fatalf("margin_per_qty=%s want exact %s", perQty, wantPerQty)
+	}
+	if new(big.Int).Mul(perQty, scenarioQty01).Cmp(got) != 0 {
+		t.Fatalf("margin_per_qty*orderQty must equal required exactly")
+	}
+}
+
+// 场景 2：1 张 @ 50,300 → IM 5,030 USDT；仅 1000 USDT 余额的账户必须被拒绝。
+func TestPrecision_Scenario2_OneContractRejectedWith1000USDT(t *testing.T) {
+	if got := RequiredMargin(scenarioPrice, scenarioQty1); got.Cmp(usdt18(5030)) != 0 {
+		t.Fatalf("required=%s want %s (5030 USDT @1e18)", got, usdt18(5030))
+	}
+	m := newTestManager(t)
+	defer m.Close()
+	ctx := context.Background()
+	user := marginTestUser
+	if err := m.Deposit(ctx, user, usdt18(1000), idemDeposit(user)); err != nil {
+		t.Fatalf("deposit: %v", err)
+	}
+	if acc := mustBalance(t, m, user); acc.Available.Cmp(usdt18(1000)) != 0 {
+		t.Fatalf("available=%s want %s", acc.Available, usdt18(1000))
+	}
+	err := m.Reserve(ctx, user, "scenario2-1ct", RequiredMargin(scenarioPrice, scenarioQty1),
+		scenarioQty1, idemReserve("scenario2-1ct"))
+	if !errors.Is(err, ErrInsufficientMargin) {
+		t.Fatalf("1 contract on 1000 USDT must be rejected with ErrInsufficientMargin, got %v", err)
+	}
+	assertBuckets(t, mustBalance(t, m, user), usdt18(1000), big.NewInt(0), big.NewInt(0))
+}
+
+// 场景 3：1 张仓位占用 5,030 USDT，部分平仓 30% → 释放 1,509 USDT，剩余 3,521 USDT。
+func TestPrecision_Scenario3_PartialCloseRelease(t *testing.T) {
+	m := newTestManager(t)
+	defer m.Close()
+	ctx := context.Background()
+	user := marginTestUser
+	orderID := "scenario3-1ct"
+
+	if err := m.Deposit(ctx, user, usdt18(10000), idemDeposit(user)); err != nil {
+		t.Fatalf("deposit: %v", err)
+	}
+	required := RequiredMargin(scenarioPrice, scenarioQty1)
+	if err := m.Reserve(ctx, user, orderID, required, scenarioQty1, idemReserve(orderID)); err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+	perQty := new(big.Int).Div(required, scenarioQty1)
+	if err := m.ReleaseFill(ctx, orderID, "0", scenarioQty1, scenarioQty1, perQty,
+		idemFill(orderID, "0")); err != nil {
+		t.Fatalf("release fill: %v", err)
+	}
+	if acc := mustBalance(t, m, user); acc.PositionReserved.Cmp(usdt18(5030)) != 0 {
+		t.Fatalf("positionReserved=%s want %s", acc.PositionReserved, usdt18(5030))
+	}
+
+	closed := new(big.Int).Div(new(big.Int).Mul(scenarioQty1, big.NewInt(30)), big.NewInt(100))
+	if err := releasePositionMargin(m, 9001, user, scenarioQty1, closed); err != nil {
+		t.Fatalf("release position margin: %v", err)
+	}
+	acc := mustBalance(t, m, user)
+	if acc.PositionReserved.Cmp(usdt18(3521)) != 0 {
+		t.Fatalf("remaining positionReserved=%s want %s", acc.PositionReserved, usdt18(3521))
+	}
+	wantAvailable := new(big.Int).Sub(usdt18(10000), usdt18(3521))
+	if acc.Available.Cmp(wantAvailable) != 0 {
+		t.Fatalf("available=%s want %s", acc.Available, wantAvailable)
+	}
+	rows := releaseLedgerRows(t, m, user)
+	if len(rows) != 1 || rows[0].Amount.Cmp(usdt18(1509)) != 0 {
+		t.Fatalf("expect 1 release row of %s, got %+v", usdt18(1509), rows)
+	}
+	// 完全平仓必须释放全部剩余，无残留。
+	if err := releasePositionMargin(m, 9002, user, closed, closed); err != nil {
+		t.Fatalf("release full: %v", err)
+	}
+	if acc := mustBalance(t, m, user); acc.PositionReserved.Sign() != 0 {
+		t.Fatalf("full close must release all position margin, got %s", acc.PositionReserved)
+	}
+}

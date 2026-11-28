@@ -104,7 +104,7 @@ func (r *pgOrderRepository) NonceUsed(ctx context.Context, maker, nonce, exclude
 func (r *pgOrderRepository) EnsureSignature(ctx context.Context, o *ClaimedOrder) error {
 	_, err := r.db.ExecContext(ctx, insertSignatureSQL,
 		o.ID, o.Maker.Hex(), o.Taker.Hex(), tokenHex(o, true), tokenHex(o, false),
-		o.IsLong, o.Price.String(), o.Qty.String(), o.Nonce.String(), o.Expiry,
+		o.IsLong, o.SignedPrice.String(), o.SignedQty.String(), o.Nonce.String(), o.Expiry,
 		o.FeeRate.String(), strconv.Itoa(tifCode(o.TIF)), signatureHex(o.Signature))
 	return err
 }
@@ -166,7 +166,7 @@ const insertSignatureSQL = `
 func insertSignatureTx(ctx context.Context, tx *sql.Tx, o *ClaimedOrder) error {
 	_, err := tx.ExecContext(ctx, insertSignatureSQL,
 		o.ID, o.Maker.Hex(), o.Taker.Hex(), tokenHex(o, true), tokenHex(o, false),
-		o.IsLong, o.Price.String(), o.Qty.String(), o.Nonce.String(), o.Expiry,
+		o.IsLong, o.SignedPrice.String(), o.SignedQty.String(), o.Nonce.String(), o.Expiry,
 		o.FeeRate.String(), strconv.Itoa(tifCode(o.TIF)), signatureHex(o.Signature))
 	return err
 }

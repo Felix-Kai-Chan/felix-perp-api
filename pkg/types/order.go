@@ -128,12 +128,26 @@ func (r *OrderRequest) Validate() error {
 	if !ok || price.Sign() <= 0 {
 		return errors.New("price must be a positive decimal integer")
 	}
-	if err := obtypes.ValidateBTCPerpPrice(price); err != nil {
+	if price.Cmp(big.NewInt(1_000_000_000_000_000_000)) >= 0 {
+		internalPrice, priceRem := new(big.Int).QuoRem(price, big.NewInt(1e10), new(big.Int))
+		if priceRem.Sign() != 0 {
+			return errors.New("price must use exact 1e18 order units")
+		}
+		if err := obtypes.ValidateBTCPerpPrice(internalPrice); err != nil {
+			return err
+		}
+	} else if err := obtypes.ValidateBTCPerpPrice(price); err != nil {
 		return err
 	}
 	qty, ok := new(big.Int).SetString(r.Qty, 10)
 	if !ok || qty.Sign() <= 0 {
 		return errors.New("qty must be a positive decimal integer")
+	}
+	if qty.Cmp(big.NewInt(1_000_000_000_000_000_000)) >= 0 {
+		_, qtyRem := new(big.Int).QuoRem(qty, big.NewInt(1e10), new(big.Int))
+		if qtyRem.Sign() != 0 {
+			return errors.New("qty must use exact 1e18 order units")
+		}
 	}
 	if _, ok := new(big.Int).SetString(r.Nonce, 10); !ok {
 		return errors.New("invalid nonce")

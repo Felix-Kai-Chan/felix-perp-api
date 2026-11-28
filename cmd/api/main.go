@@ -9,12 +9,16 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/chantrumps/felix-perp-api/pkg/api"
 	"github.com/chantrumps/felix-perp-api/pkg/auth"
 	"github.com/chantrumps/felix-perp-api/pkg/margin"
+	"github.com/chantrumps/felix-perp-api/pkg/marketdata"
+	"github.com/chantrumps/felix-perp-api/pkg/marketdata/stocks"
 	"github.com/chantrumps/felix-perp-api/pkg/service"
 
 	"github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/book"
@@ -140,11 +144,30 @@ func main() {
 		addr = cfg.ListenAddr
 	}
 	if addr == "" {
-		addr = ":8080"
+		addr = ":8082"
 	}
 
 	apiSrv := api.New(gw)
 	apiSrv.SetStore(ob, marginMgr, st)
+
+	// ---- 只读行情（Stage 3）：Crypto 走本地 Python 行情服务，Stocks 走 Alpaca ----
+	// 与交易链路完全隔离：不读写 MarkPriceOracle、不参与保证金/强平/资金费计算。
+	marketSvc := marketdata.New(marketdata.Config{
+		CryptoBaseURL:   os.Getenv("MARKET_DATA_BASE_URL"),
+		UpstreamTimeout: time.Duration(envInt("MARKET_DATA_TIMEOUT_SECONDS", 5)) * time.Second,
+	})
+	if stockCfg := stocks.ConfigFromEnv(); stockCfg.Provider == "alpaca" && stockCfg.KeyID != "" && stockCfg.Secret != "" {
+		provider := stocks.New(stockCfg)
+		marketSvc.SetStocksProvider(provider)
+		_, coverage, note := provider.Capabilities()
+		log.Printf("[market] stock provider=alpaca coverage=%s (%s)", coverage, note)
+	} else {
+		log.Printf("[market] stock provider not configured (set STOCK_DATA_PROVIDER=alpaca and ALPACA_KEY_ID / ALPACA_SECRET)")
+	}
+	apiSrv.SetMarketData(marketSvc)
+	log.Printf("[market] crypto market data source: %s", marketBaseURLForLog())
+
+
 
 	// ---- 标记价格预言机只读绑定（供 /api/margin 与 /api/price 使用） ----
 	// MARK_ORACLE_ADDR 来自环境变量（不修改任何 .env 文件；若未配置，相关接口返回 503）。
@@ -175,7 +198,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           api.ReadOnlyCORSMiddleware(corsOriginsFromEnv())(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -200,3 +223,43 @@ func main() {
 
 	log.Println(" API gateway stopped")
 }
+
+// envInt 读取整数环境变量，缺省或非法时返回 fallback。
+func envInt(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
+}
+
+// corsOriginsFromEnv 解析只读行情接口允许的来源列表（逗号分隔，不使用通配符）。
+// 默认只允许本地 Vite 开发服务器；生产环境应通过同源反向代理访问，或显式配置来源。
+func corsOriginsFromEnv() []string {
+	raw := strings.TrimSpace(os.Getenv("CORS_ALLOWED_ORIGINS"))
+	if raw == "" {
+		return []string{"http://127.0.0.1:5174", "http://localhost:5174"}
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func marketBaseURLForLog() string {
+	if v := strings.TrimSpace(os.Getenv("MARKET_DATA_BASE_URL")); v != "" {
+		return v
+	}
+	return marketdata.DefaultCryptoBaseURL
+}
+
+

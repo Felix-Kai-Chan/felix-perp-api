@@ -588,7 +588,8 @@ func TestFormalExecPG_ReducePositionRealizesPnL(t *testing.T) {
 	price1 := int64(10_000_000_000_000)
 	price2 := int64(11_000_000_000_000)
 	realized := new(big.Int).Sub(big.NewInt(price2), big.NewInt(price1))
-	realized.Mul(realized, big.NewInt(100))
+	realized.Mul(realized, big.NewInt(100)) // qty=100
+	realized.Mul(realized, big.NewInt(100)) // 1e16 -> 账本 1e18
 
 	if _, err := e.entry.PlaceOrder(context.Background(), formalSignedRequest(t, makerKey, e.id("a-long"), true, price1, 100, 1)); err != nil {
 		t.Fatalf("a buy: %v", err)

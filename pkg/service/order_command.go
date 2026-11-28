@@ -15,20 +15,22 @@ import (
 // ClaimedOrder 是一次成功 Claim 的订单事实快照，交给执行阶段消费。
 // 它只包含签名覆盖的字段与执行策略，不允许执行阶段重新解释或改写。
 type ClaimedOrder struct {
-	ID         string
-	Maker      common.Address
-	Taker      common.Address
-	BaseToken  common.Address
-	QuoteToken common.Address
-	IsLong     bool
-	Price      *big.Int
-	Qty        *big.Int
-	Nonce      *big.Int
-	Expiry     int64
-	Symbol     string
-	TIF        obtypes.TimeInForce
-	FeeRate    *big.Int
-	Signature  []byte
+	ID          string
+	Maker       common.Address
+	Taker       common.Address
+	BaseToken   common.Address
+	QuoteToken  common.Address
+	IsLong      bool
+	Price       *big.Int // internal orderbook scale (1e8 price, legacy qty)
+	Qty         *big.Int // internal orderbook scale
+	SignedPrice *big.Int // original EIP-712 price (1e18)
+	SignedQty   *big.Int // original EIP-712 qty (1e18)
+	Nonce       *big.Int
+	Expiry      int64
+	Symbol      string
+	TIF         obtypes.TimeInForce
+	FeeRate     *big.Int
+	Signature   []byte
 }
 
 // StoredOrder 是 orders 行的只读快照，用于幂等参数比较与响应组装。
@@ -119,21 +121,27 @@ func (e *OrderEntry) PlaceOrder(ctx context.Context, req *types.OrderRequest) (*
 		return nil, err
 	}
 
+	internalPrice, internalQty, err := toInternalOrderUnits(signed.Price, signed.Qty)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+	}
 	order := &ClaimedOrder{
-		ID:         cmd.ClientOrderID,
-		Maker:      recovered,
-		Taker:      signed.Taker,
-		BaseToken:  signed.BaseToken,
-		QuoteToken: signed.QuoteToken,
-		IsLong:     signed.IsLong,
-		Price:      signed.Price,
-		Qty:        signed.Qty,
-		Nonce:      signed.Nonce,
-		Expiry:     signed.Expiry.Int64(),
-		Symbol:     cmd.Symbol,
-		TIF:        tif,
-		FeeRate:    signed.FeeRate,
-		Signature:  signed.Signature,
+		ID:          cmd.ClientOrderID,
+		Maker:       recovered,
+		Taker:       signed.Taker,
+		BaseToken:   signed.BaseToken,
+		QuoteToken:  signed.QuoteToken,
+		IsLong:      signed.IsLong,
+		Price:       internalPrice,
+		Qty:         internalQty,
+		SignedPrice: new(big.Int).Set(signed.Price),
+		SignedQty:   new(big.Int).Set(signed.Qty),
+		Nonce:       signed.Nonce,
+		Expiry:      signed.Expiry.Int64(),
+		Symbol:      cmd.Symbol,
+		TIF:         tif,
+		FeeRate:     signed.FeeRate,
+		Signature:   signed.Signature,
 	}
 
 	if e.risk != nil {
@@ -193,6 +201,33 @@ func (e *OrderEntry) PlaceOrder(ctx context.Context, req *types.OrderRequest) (*
 		return nil, fmt.Errorf("%w: finalize claim: %v", ErrExecutionUncertain, err)
 	}
 	return result, nil
+}
+
+// Order signatures use 1e18 price/quantity units for FelixDealer. The matching
+// engine retains its established 1e8 price representation; conversion is exact
+// and happens only at this API execution boundary.
+var orderUnitScale = big.NewInt(1e10)
+
+func toInternalOrderUnits(price18, qty18 *big.Int) (*big.Int, *big.Int, error) {
+	if price18 == nil || qty18 == nil {
+		return nil, nil, errors.New("nil signed price or qty")
+	}
+	legacyPriceLimit := big.NewInt(1_000_000_000_000_000)
+	if price18.Cmp(legacyPriceLimit) < 0 {
+		return new(big.Int).Set(price18), new(big.Int).Set(qty18), nil
+	}
+	if qty18.Cmp(legacyPriceLimit) < 0 {
+		return nil, nil, errors.New("mixed legacy and 1e18 order units")
+	}
+	price, priceRem := new(big.Int).QuoRem(price18, orderUnitScale, new(big.Int))
+	qty, qtyRem := new(big.Int).QuoRem(qty18, orderUnitScale, new(big.Int))
+	if priceRem.Sign() != 0 || qtyRem.Sign() != 0 {
+		return nil, nil, errors.New("signed price and qty must be exact 1e18-to-internal conversions")
+	}
+	if price.Sign() <= 0 || qty.Sign() <= 0 {
+		return nil, nil, errors.New("signed price and qty must remain positive after conversion")
+	}
+	return price, qty, nil
 }
 
 // resolveDuplicate 处理 Claim 冲突：参数一致则幂等返回既有结果，否则明确冲突。
@@ -273,7 +308,7 @@ func storedSignatureMatches(sig StoredSignature, order *ClaimedOrder) bool {
 	if !decimalEqual(sig.Nonce, order.Nonce) {
 		return false
 	}
-	return decimalEqual(sig.Price, order.Price) && decimalEqual(sig.Qty, order.Qty)
+	return decimalEqual(sig.Price, order.SignedPrice) && decimalEqual(sig.Qty, order.SignedQty)
 }
 
 func decimalEqual(stored string, want *big.Int) bool {

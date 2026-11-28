@@ -57,6 +57,11 @@ const DefaultSymbol = "BTC-PERP"
 // Leverage 与 orderbook/pkg/margin 保持一致。
 const Leverage = 10
 
+// USDTScale 把 qty(1e8)×price(1e8) 的 1e16 数量级归一为账本 USDT 1e18 口径：
+// Notional18 = qty * price * USDTScale。账本内所有 USDT 金额（balance / reserved /
+// position_reserved / ledger.amount / PnL）一律 1e18，与链上 quoteToken 精度一致。
+const USDTScale int64 = 100
+
 // 业务错误，由 Service 映射为 HTTP 码。
 var (
 	ErrInsufficientMargin  = errors.New("insufficient available margin")
@@ -209,9 +214,11 @@ func (m *Manager) Deposit(ctx context.Context, user string, amount *big.Int, ide
 	return tx.Commit()
 }
 
-// RequiredMargin 计算下单所需保证金：InitialMargin = qty * price / leverage，与 margin.Compute 口径一致。
+// RequiredMargin 计算下单所需保证金：InitialMargin = qty * price * USDTScale / leverage，
+// 输出账本口径 USDT 1e18，与 orderbook/pkg/margin.Compute 的 InitialMargin 完全一致。
 func RequiredMargin(price, qty *big.Int) *big.Int {
 	notional := new(big.Int).Mul(qty, price)
+	notional.Mul(notional, big.NewInt(USDTScale))
 	return new(big.Int).Div(notional, big.NewInt(Leverage))
 }
 
@@ -358,6 +365,7 @@ func (m *Manager) reserveTx(ctx context.Context, tx *sql.Tx, user, orderID strin
 	}
 
 	// 预约记录：order_qty/remaining_qty 是订单数量，margin_per_qty = amount/orderQty。
+	// amount = orderQty*price*USDTScale/Leverage，因此对 orderQty 整除，无截断损失。
 	// reserved_amount 为当前未成交部分的 OrderReserved；position_reserved_amount 为已转入仓位累计。
 	marginPerQty := new(big.Int).Div(amount, orderQty)
 	if _, err := tx.ExecContext(ctx, `

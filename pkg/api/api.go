@@ -87,6 +87,7 @@ type Server struct {
 	st     *store.Store
 	pos    PositionSource
 	oracle MarkPriceOracleReader
+	market MarketDataProvider
 	mux    *http.ServeMux
 }
 
@@ -119,6 +120,11 @@ func (s *Server) RegisterMux(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/depth", s.handleDepth)
 	mux.HandleFunc("GET /api/margin", s.handleMargin)
 	mux.HandleFunc("GET /api/price", s.handlePrice)
+	// 只读行情（Stage 3）：与交易链路完全隔离，不写入任何账本或链上状态。
+	mux.HandleFunc("GET /api/markets", s.handleMarkets)
+	mux.HandleFunc("GET /api/markets/status", s.handleMarketStatus)
+	mux.HandleFunc("GET /api/markets/{symbol}/ticker", s.handleMarketTicker)
+	mux.HandleFunc("GET /api/markets/{symbol}/candles", s.handleMarketCandles)
 	s.mux = mux
 }
 
@@ -420,7 +426,15 @@ func (s *Server) handleMargin(w http.ResponseWriter, r *http.Request) {
 		"mark_price":     format1e8(markPrice),
 		"mark_price_1e8": markPrice.String(),
 		"mark_source":    "MarkPriceOracle.getMarkPriceSafe",
-		"positions":      items,
+		// 账本口径声明：所有金额字段均为 USDT 1e18 整数（与链上 quoteToken 一致），
+		// 客户端必须按 1e18 解析，禁止直接当作 USDT 数值展示。
+		"unit": "USDT_1e18",
+		"precision": map[string]any{
+			"qty_decimals":   8,
+			"price_decimals": 8,
+			"usdt_decimals":  18,
+		},
+		"positions": items,
 	})
 }
 
