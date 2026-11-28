@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +10,9 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/chantrumps/felix-perp-api/pkg/depositsync"
 	"github.com/chantrumps/felix-perp-api/pkg/margin"
 	"github.com/chantrumps/felix-perp-api/pkg/service"
 	"github.com/chantrumps/felix-perp-api/pkg/types"
@@ -71,25 +74,39 @@ type OrderGateway interface {
 	QueryGateway
 }
 
+// BotStore 是 API 对 Bot 配置持久化的契约（由 service.BotConfigStore 满足）。
+type BotStore interface {
+	Get(ctx context.Context, botID string) (*service.BotConfig, error)
+	List(ctx context.Context) ([]*service.BotConfig, error)
+	Upsert(ctx context.Context, botID string, bc *service.BotConfig) (*service.BotConfig, error)
+}
+
+// DepositLister 是 API 对链上充值事件审计的只读契约（由 depositsync.Store 满足）。
+type DepositLister interface {
+	ListByUser(ctx context.Context, user string, limit int) ([]depositsync.DepositRecord, error)
+}
+
+// Server HTTP API。所有写操作（下单/撤单）统一进入 Service；读操作（深度/保证金）
+// 直接查 orderbook 与 margin manager。
+type Server struct {
+	svc      OrderGateway
+	ob       *book.Orderbook
+	mgr      *margin.Manager
+	st       *store.Store
+	pos      PositionSource
+	oracle   MarkPriceOracleReader
+	market   MarketDataProvider
+	bots     BotStore
+	deposits DepositLister
+	mux      *http.ServeMux
+}
+
 var (
 	// 正式 Service 的写路径与只读路径均满足完整契约。
 	_ CommandGateway = (*service.OrderEntry)(nil)
 	// 正式 Service 的查询入口已满足只读契约。
 	_ QueryGateway = (*service.OrderQueryService)(nil)
 )
-
-// Server HTTP API。所有写操作（下单/撤单）统一进入 Service；读操作（深度/保证金）
-// 直接查 orderbook 与 margin manager。
-type Server struct {
-	svc    OrderGateway
-	ob     *book.Orderbook
-	mgr    *margin.Manager
-	st     *store.Store
-	pos    PositionSource
-	oracle MarkPriceOracleReader
-	market MarketDataProvider
-	mux    *http.ServeMux
-}
 
 func New(svc OrderGateway) *Server {
 	return &Server{svc: svc, mux: http.NewServeMux()}
@@ -110,6 +127,12 @@ func (s *Server) SetPositions(p PositionSource) { s.pos = p }
 // SetOracle 注入链上可信 Mark Price 读取器。未注入时保证金/价格接口返回 503。
 func (s *Server) SetOracle(o MarkPriceOracleReader) { s.oracle = o }
 
+// SetBotStore 注入 Bot 配置持久化。
+func (s *Server) SetBotStore(b BotStore) { s.bots = b }
+
+// SetDeposits 注入链上充值事件读取器；未注入时 /api/deposits 返回 503。
+func (s *Server) SetDeposits(d DepositLister) { s.deposits = d }
+
 func (s *Server) RegisterMux(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/orders", s.handleOrders)
 	mux.HandleFunc("DELETE /api/orders", s.handleCancel)
@@ -119,7 +142,13 @@ func (s *Server) RegisterMux(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/fills/{id}/settlement", s.handleFillSettlement)
 	mux.HandleFunc("GET /api/depth", s.handleDepth)
 	mux.HandleFunc("GET /api/margin", s.handleMargin)
+	mux.HandleFunc("GET /api/account", s.handleAccount)
+	mux.HandleFunc("GET /api/ledger", s.handleLedger)
+	mux.HandleFunc("GET /api/deposits", s.handleDeposits)
 	mux.HandleFunc("GET /api/price", s.handlePrice)
+	mux.HandleFunc("GET /api/bots", s.handleListBots)
+	mux.HandleFunc("GET /api/bots/{id}", s.handleGetBot)
+	mux.HandleFunc("PUT /api/bots/{id}", s.handleUpdateBot)
 	// 只读行情（Stage 3）：与交易链路完全隔离，不写入任何账本或链上状态。
 	mux.HandleFunc("GET /api/markets", s.handleMarkets)
 	mux.HandleFunc("GET /api/markets/status", s.handleMarketStatus)
@@ -438,6 +467,163 @@ func (s *Server) handleMargin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// ---------- 账户资金桶 / 资金流水（只读，账本口径） ----------
+
+// accountResponse 是账户级资金桶快照（账本口径 USDT 1e18 整数）。
+type accountResponse struct {
+	User             string `json:"user"`
+	Unit             string `json:"unit"`
+	Balance          string `json:"balance"`
+	Available        string `json:"available"`
+	OrderReserved    string `json:"order_reserved"`
+	PositionReserved string `json:"position_reserved"`
+	Reserved         string `json:"reserved"`
+	RealizedPnL      string `json:"realized_pnl"`
+}
+
+// handleAccount 读取 margin manager 的账户三段桶：Balance / OrderReserved /
+// PositionReserved / Available。地址统一规范化为 EIP-55 校验和形式，与
+// depositsync（ev.User.Hex()）和订单 maker 口径一致。
+func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
+	user := strings.TrimSpace(r.URL.Query().Get("user"))
+	if !common.IsHexAddress(user) {
+		http.Error(w, "valid user address required (?user=0x...)", http.StatusBadRequest)
+		return
+	}
+	if s.mgr == nil {
+		http.Error(w, "margin manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	addr := common.HexToAddress(user).Hex()
+	acct, err := s.mgr.Balance(r.Context(), addr)
+	if err != nil {
+		http.Error(w, "account unavailable: "+err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	reserved := new(big.Int).Add(acct.OrderReserved, acct.PositionReserved)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(accountResponse{
+		User:             addr,
+		Unit:             "USDT_1e18",
+		Balance:          acct.Balance.String(),
+		Available:        acct.Available.String(),
+		OrderReserved:    acct.OrderReserved.String(),
+		PositionReserved: acct.PositionReserved.String(),
+		Reserved:         reserved.String(),
+		RealizedPnL:      acct.RealizedPnL.String(),
+	})
+}
+
+// ledgerItem 是单条资金流水（金额均为 USDT 1e18 整数，字符串化）。
+type ledgerItem struct {
+	ID                    int64  `json:"id"`
+	OrderID               string `json:"order_id"`
+	Kind                  string `json:"kind"`
+	Amount                string `json:"amount"`
+	BalanceAfter          string `json:"balance_after"`
+	OrderReservedAfter    string `json:"order_reserved_after"`
+	PositionReservedAfter string `json:"position_reserved_after"`
+	CreatedAt             string `json:"created_at"`
+}
+
+// handleLedger 读取 margin manager 的资金流水（充值/冻结/成交转入/释放）。
+func (s *Server) handleLedger(w http.ResponseWriter, r *http.Request) {
+	user := strings.TrimSpace(r.URL.Query().Get("user"))
+	if !common.IsHexAddress(user) {
+		http.Error(w, "valid user address required (?user=0x...)", http.StatusBadRequest)
+		return
+	}
+	if s.mgr == nil {
+		http.Error(w, "margin manager not configured", http.StatusServiceUnavailable)
+		return
+	}
+	limit := parseLimitParam(r.URL.Query().Get("limit"))
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	addr := common.HexToAddress(user).Hex()
+	entries, err := s.mgr.Ledger(r.Context(), addr, limit)
+	if err != nil {
+		http.Error(w, "ledger unavailable: "+err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	items := make([]ledgerItem, 0, len(entries))
+	for _, e := range entries {
+		items = append(items, ledgerItem{
+			ID:                    e.ID,
+			OrderID:               e.OrderID,
+			Kind:                  e.Kind,
+			Amount:                e.Amount.String(),
+			BalanceAfter:          e.BalanceAfter.String(),
+			OrderReservedAfter:    e.OrderReservedAfter.String(),
+			PositionReservedAfter: e.PositionReservedAfter.String(),
+			CreatedAt:             e.CreatedAt.UTC().Format(time.RFC3339),
+		})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"user":    addr,
+		"unit":    "USDT_1e18",
+		"entries": items,
+	})
+}
+
+// depositItem 是单条链上充值事件（金额为 USDT 1e18）。
+type depositItem struct {
+	TxHash      string `json:"tx_hash"`
+	LogIndex    int64  `json:"log_index"`
+	Amount      string `json:"amount"`
+	BlockNumber int64  `json:"block_number"`
+	BlockHash   string `json:"block_hash"`
+	CreatedAt   string `json:"created_at"`
+}
+
+// handleDeposits 读取某地址的链上充值事件（审计视图，含 tx hash / 区块）。
+func (s *Server) handleDeposits(w http.ResponseWriter, r *http.Request) {
+	user := strings.TrimSpace(r.URL.Query().Get("user"))
+	if !common.IsHexAddress(user) {
+		http.Error(w, "valid user address required (?user=0x...)", http.StatusBadRequest)
+		return
+	}
+	if s.deposits == nil {
+		http.Error(w, "deposit store not configured", http.StatusServiceUnavailable)
+		return
+	}
+	limit := parseLimitParam(r.URL.Query().Get("limit"))
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	addr := common.HexToAddress(user).Hex()
+	records, err := s.deposits.ListByUser(r.Context(), addr, limit)
+	if err != nil {
+		http.Error(w, "deposits unavailable: "+err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	items := make([]depositItem, 0, len(records))
+	for _, d := range records {
+		items = append(items, depositItem{
+			TxHash:      d.TxHash,
+			LogIndex:    d.LogIndex,
+			Amount:      d.Amount,
+			BlockNumber: d.BlockNumber,
+			BlockHash:   d.BlockHash,
+			CreatedAt:   d.CreatedAt.UTC().Format(time.RFC3339),
+		})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"user":     addr,
+		"unit":     "USDT_1e18",
+		"deposits": items,
+	})
+}
+
 // ---------- 价格查询（只读，可信 Mark Price） ----------
 
 func (s *Server) handlePrice(w http.ResponseWriter, r *http.Request) {
@@ -478,6 +664,75 @@ func (s *Server) handlePrice(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
+}
+
+// format1e8
+// ---------- Bot 配置管理（阶段 A：前端可控参数，热生效） ----------
+
+func (s *Server) handleListBots(w http.ResponseWriter, r *http.Request) {
+	if s.bots == nil {
+		http.Error(w, "bot store not configured", http.StatusInternalServerError)
+		return
+	}
+	list, err := s.bots.List(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"bots": list})
+}
+
+func (s *Server) handleGetBot(w http.ResponseWriter, r *http.Request) {
+	if s.bots == nil {
+		http.Error(w, "bot store not configured", http.StatusInternalServerError)
+		return
+	}
+	botID := strings.TrimSpace(r.PathValue("id"))
+	if botID == "" {
+		http.Error(w, "bot id required", http.StatusBadRequest)
+		return
+	}
+	bc, err := s.bots.Get(r.Context(), botID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "bot not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(bc)
+}
+
+func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
+	if s.bots == nil {
+		http.Error(w, "bot store not configured", http.StatusInternalServerError)
+		return
+	}
+	botID := strings.TrimSpace(r.PathValue("id"))
+	if botID == "" {
+		http.Error(w, "bot id required", http.StatusBadRequest)
+		return
+	}
+	var bc service.BotConfig
+	if err := json.NewDecoder(r.Body).Decode(&bc); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	bc.BotID = botID
+	if err := bc.Validate(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	out, err := s.bots.Upsert(r.Context(), botID, &bc)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(out)
 }
 
 // format1e8 把 1e8 精度的整数格式化为带 8 位小数的十进制字符串（纯整数运算）。

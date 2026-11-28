@@ -16,6 +16,7 @@ import (
 
 	"github.com/chantrumps/felix-perp-api/pkg/api"
 	"github.com/chantrumps/felix-perp-api/pkg/auth"
+	"github.com/chantrumps/felix-perp-api/pkg/depositsync"
 	"github.com/chantrumps/felix-perp-api/pkg/margin"
 	"github.com/chantrumps/felix-perp-api/pkg/marketdata"
 	"github.com/chantrumps/felix-perp-api/pkg/marketdata/stocks"
@@ -150,6 +151,29 @@ func main() {
 	apiSrv := api.New(gw)
 	apiSrv.SetStore(ob, marginMgr, st)
 
+	// 链上充值记录（只读审计视图）：与 deposit_sync 共用同一 PG DSN。
+	// 打不开也不阻断 API 启动，仅 /api/deposits 返回 503。
+	if depStore, derr := depositsync.New(cfg.Postgres.DSN); derr != nil {
+		log.Printf(" deposit store unavailable for /api/deposits: %v", derr)
+	} else {
+		defer depStore.Close()
+		if e := depStore.EnsureSchema(ctx); e != nil {
+			log.Printf(" deposit schema ensure (api read path): %v", e)
+		}
+		apiSrv.SetDeposits(depStore)
+	}
+
+	// Bot 配置管理（阶段 A）
+	botStore := service.NewBotConfigStore(st.DB())
+	if err := botStore.EnsureSchema(ctx); err != nil {
+		log.Fatalf(" bot config schema: %v", err)
+	}
+	if err := botStore.SeedDefaults(ctx); err != nil {
+		log.Fatalf(" bot config seed: %v", err)
+	}
+	apiSrv.SetBotStore(botStore)
+	log.Printf("[api] bot config store ready")
+
 	// ---- 只读行情（Stage 3）：Crypto 走本地 Python 行情服务，Stocks 走 Alpaca ----
 	// 与交易链路完全隔离：不读写 MarkPriceOracle、不参与保证金/强平/资金费计算。
 	marketSvc := marketdata.New(marketdata.Config{
@@ -166,8 +190,6 @@ func main() {
 	}
 	apiSrv.SetMarketData(marketSvc)
 	log.Printf("[market] crypto market data source: %s", marketBaseURLForLog())
-
-
 
 	// ---- 标记价格预言机只读绑定（供 /api/margin 与 /api/price 使用） ----
 	// MARK_ORACLE_ADDR 来自环境变量（不修改任何 .env 文件；若未配置，相关接口返回 503）。
@@ -261,5 +283,3 @@ func marketBaseURLForLog() string {
 	}
 	return marketdata.DefaultCryptoBaseURL
 }
-
-

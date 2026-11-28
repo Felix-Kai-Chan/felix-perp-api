@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"math/big"
 	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -76,11 +77,12 @@ type Account struct {
 	OrderReserved    *big.Int
 	PositionReserved *big.Int
 	Available        *big.Int
+	RealizedPnL      *big.Int
 }
 
 func zeroAccount() Account {
 	z := func() *big.Int { return big.NewInt(0) }
-	return Account{Balance: z(), OrderReserved: z(), PositionReserved: z(), Available: z()}
+	return Account{Balance: z(), OrderReserved: z(), PositionReserved: z(), Available: z(), RealizedPnL: z()}
 }
 
 // Manager 操作 account_margin / margin_reservations / position_margin / margin_ledger。
@@ -116,6 +118,9 @@ func (m *Manager) EnsureSchema(ctx context.Context) error {
 			updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		)`,
 		`ALTER TABLE account_margin ADD COLUMN IF NOT EXISTS position_reserved NUMERIC NOT NULL DEFAULT 0`,
+		// 已实现盈亏由成交落库路径（orderbook store CreditRealizedPnlTx）维护；
+		// 这里补列，确保只跑 margin 迁移的库/测试也能读到该列。
+		`ALTER TABLE account_margin ADD COLUMN IF NOT EXISTS realized_pnl NUMERIC NOT NULL DEFAULT 0`,
 		`CREATE TABLE IF NOT EXISTS margin_reservations (
 			order_id                 TEXT PRIMARY KEY,
 			user_addr                TEXT NOT NULL,
@@ -166,11 +171,11 @@ func (m *Manager) EnsureSchema(ctx context.Context) error {
 
 // Balance 返回账户资金快照。
 func (m *Manager) Balance(ctx context.Context, user string) (Account, error) {
-	var b, r, pr string
+	var b, r, pr, rp string
 	row := m.db.QueryRowContext(ctx,
-		`SELECT COALESCE(balance,'0'), COALESCE(reserved,'0'), COALESCE(position_reserved,'0')
+		`SELECT COALESCE(balance,'0'), COALESCE(reserved,'0'), COALESCE(position_reserved,'0'), COALESCE(realized_pnl,'0')
 		 FROM account_margin WHERE user_addr=$1`, user)
-	if err := row.Scan(&b, &r, &pr); err != nil {
+	if err := row.Scan(&b, &r, &pr, &rp); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return zeroAccount(), nil
 		}
@@ -179,8 +184,9 @@ func (m *Manager) Balance(ctx context.Context, user string) (Account, error) {
 	balance := parseBigOrZeroStr(b)
 	orderRes := parseBigOrZeroStr(r)
 	posRes := parseBigOrZeroStr(pr)
+	realized := parseBigOrZeroStr(rp)
 	available := new(big.Int).Sub(new(big.Int).Sub(balance, orderRes), posRes)
-	return Account{Balance: balance, OrderReserved: orderRes, PositionReserved: posRes, Available: available}, nil
+	return Account{Balance: balance, OrderReserved: orderRes, PositionReserved: posRes, Available: available, RealizedPnL: realized}, nil
 }
 
 // PositionReserved 返回某用户在某标的上的仓位占用保证金（仓位级追踪）。
@@ -292,13 +298,14 @@ type LedgerEntry struct {
 	BalanceAfter          *big.Int
 	OrderReservedAfter    *big.Int
 	PositionReservedAfter *big.Int
+	CreatedAt             time.Time
 }
 
 // Ledger 查流水（调试/对账）。
 func (m *Manager) Ledger(ctx context.Context, user string, limit int) ([]LedgerEntry, error) {
 	rows, err := m.db.QueryContext(ctx, `
 		SELECT id, user_addr, COALESCE(order_id,''), kind, amount, idem_key,
-		       balance_after, reserved_after, position_reserved_after
+		       balance_after, reserved_after, position_reserved_after, created_at
 		FROM margin_ledger WHERE user_addr=$1 ORDER BY id DESC LIMIT $2`, user, limit)
 	if err != nil {
 		return nil, err
@@ -309,7 +316,7 @@ func (m *Manager) Ledger(ctx context.Context, user string, limit int) ([]LedgerE
 		var e LedgerEntry
 		var amountStr, bal, res, posRes string
 		if err := rows.Scan(&e.ID, &e.UserAddr, &e.OrderID, &e.Kind, &amountStr,
-			&e.IdemKey, &bal, &res, &posRes); err != nil {
+			&e.IdemKey, &bal, &res, &posRes, &e.CreatedAt); err != nil {
 			return nil, err
 		}
 		e.Amount = parseBigOrZeroStr(amountStr)

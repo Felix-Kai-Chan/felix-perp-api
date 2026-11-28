@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -123,6 +124,43 @@ func (s *Store) RecordDepositEvent(ctx context.Context, ev indexer.DepositEvent,
 		return false, err
 	}
 	return n > 0, nil
+}
+
+// DepositRecord 是充值事件的审计视图（金额为链上 USDT 1e18 整数）。
+type DepositRecord struct {
+	TxHash      string
+	LogIndex    int64
+	Amount      string
+	BlockNumber int64
+	BlockHash   string
+	CreatedAt   time.Time
+}
+
+// ListByUser 返回某地址最近的链上充值事件，按区块号/日志序号倒序。
+// 地址大小写不敏感（deposit_events.user_addr 存储为 EIP-55 校验和）。
+func (s *Store) ListByUser(ctx context.Context, user string, limit int) ([]DepositRecord, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT tx_hash, log_index, COALESCE(amount,0)::text, block_number, block_hash, created_at
+		FROM deposit_events
+		WHERE lower(user_addr) = lower($1)
+		ORDER BY block_number DESC, log_index DESC
+		LIMIT $2`, user, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]DepositRecord, 0)
+	for rows.Next() {
+		var d DepositRecord
+		if err := rows.Scan(&d.TxHash, &d.LogIndex, &d.Amount, &d.BlockNumber, &d.BlockHash, &d.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
 }
 
 // SumCreditedByUser 返回某用户已记录的链上 Deposit 累计额（审计口径，非权威余额）。
