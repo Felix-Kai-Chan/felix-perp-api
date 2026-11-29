@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chantrumps/felix-perp-api/pkg/auth"
 	"github.com/chantrumps/felix-perp-api/pkg/depositsync"
 	"github.com/chantrumps/felix-perp-api/pkg/margin"
 	"github.com/chantrumps/felix-perp-api/pkg/service"
@@ -98,7 +99,11 @@ type Server struct {
 	market   MarketDataProvider
 	bots     BotStore
 	deposits DepositLister
-	mux      *http.ServeMux
+
+	session         *auth.Session
+	requireReadAuth bool
+
+	mux *http.ServeMux
 }
 
 var (
@@ -154,6 +159,9 @@ func (s *Server) RegisterMux(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/markets/status", s.handleMarketStatus)
 	mux.HandleFunc("GET /api/markets/{symbol}/ticker", s.handleMarketTicker)
 	mux.HandleFunc("GET /api/markets/{symbol}/candles", s.handleMarketCandles)
+	mux.HandleFunc("GET /api/auth/status", s.handleAuthStatus)
+	mux.HandleFunc("POST /api/auth/nonce", s.handleAuthNonce)
+	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
 	s.mux = mux
 }
 
@@ -181,7 +189,10 @@ func parseLimitParam(v string) int {
 
 func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	user := strings.TrimSpace(q.Get("user"))
+	user, ok := s.resolveUser(w, r)
+	if !ok {
+		return
+	}
 	if !common.IsHexAddress(user) {
 		http.Error(w, "valid user address required (?user=0x...)", http.StatusBadRequest)
 		return
@@ -197,7 +208,10 @@ func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetOrder(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
-	user := strings.TrimSpace(r.URL.Query().Get("user"))
+	user, ok := s.resolveUser(w, r)
+	if !ok {
+		return
+	}
 	if id == "" {
 		http.Error(w, "order id required", http.StatusBadRequest)
 		return
@@ -217,7 +231,10 @@ func (s *Server) handleGetOrder(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListFills(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	user := strings.TrimSpace(q.Get("user"))
+	user, ok := s.resolveUser(w, r)
+	if !ok {
+		return
+	}
 	if !common.IsHexAddress(user) {
 		http.Error(w, "valid user address required (?user=0x...)", http.StatusBadRequest)
 		return
@@ -485,7 +502,10 @@ type accountResponse struct {
 // PositionReserved / Available。地址统一规范化为 EIP-55 校验和形式，与
 // depositsync（ev.User.Hex()）和订单 maker 口径一致。
 func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
-	user := strings.TrimSpace(r.URL.Query().Get("user"))
+	user, ok := s.resolveUser(w, r)
+	if !ok {
+		return
+	}
 	if !common.IsHexAddress(user) {
 		http.Error(w, "valid user address required (?user=0x...)", http.StatusBadRequest)
 		return
@@ -528,7 +548,10 @@ type ledgerItem struct {
 
 // handleLedger 读取 margin manager 的资金流水（充值/冻结/成交转入/释放）。
 func (s *Server) handleLedger(w http.ResponseWriter, r *http.Request) {
-	user := strings.TrimSpace(r.URL.Query().Get("user"))
+	user, ok := s.resolveUser(w, r)
+	if !ok {
+		return
+	}
 	if !common.IsHexAddress(user) {
 		http.Error(w, "valid user address required (?user=0x...)", http.StatusBadRequest)
 		return
@@ -583,7 +606,10 @@ type depositItem struct {
 
 // handleDeposits 读取某地址的链上充值事件（审计视图，含 tx hash / 区块）。
 func (s *Server) handleDeposits(w http.ResponseWriter, r *http.Request) {
-	user := strings.TrimSpace(r.URL.Query().Get("user"))
+	user, ok := s.resolveUser(w, r)
+	if !ok {
+		return
+	}
 	if !common.IsHexAddress(user) {
 		http.Error(w, "valid user address required (?user=0x...)", http.StatusBadRequest)
 		return

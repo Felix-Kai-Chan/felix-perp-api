@@ -151,6 +151,17 @@ func main() {
 	apiSrv := api.New(gw)
 	apiSrv.SetStore(ob, marginMgr, st)
 
+	// ---- 只读接口鉴权：钱包签名登录 -> 短期 token ----
+	authSecret := []byte(strings.TrimSpace(os.Getenv("AUTH_TOKEN_SECRET")))
+	if len(authSecret) == 0 {
+		authSecret = auth.RandomSecret()
+		log.Printf("[auth] AUTH_TOKEN_SECRET not set; using ephemeral secret (tokens invalid after restart)")
+	}
+	authTTL := time.Duration(envInt("AUTH_TOKEN_TTL_SECONDS", 3600)) * time.Second
+	requireReadAuth := parseBoolEnv("READ_AUTH_REQUIRED") || strings.EqualFold(strings.TrimSpace(os.Getenv("APP_ENV")), "production")
+	apiSrv.SetSession(auth.NewSession(authSecret, authTTL, cfg.Dex.ChainID), requireReadAuth)
+	log.Printf("[auth] read-auth required=%v ttl=%s", requireReadAuth, authTTL)
+
 	// 链上充值记录（只读审计视图）：与 deposit_sync 共用同一 PG DSN。
 	// 打不开也不阻断 API 启动，仅 /api/deposits 返回 503。
 	if depStore, derr := depositsync.New(cfg.Postgres.DSN); derr != nil {
@@ -257,6 +268,15 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+// parseBoolEnv 解析布尔环境变量（1/true/yes/on 视为真）。
+func parseBoolEnv(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }
 
 // corsOriginsFromEnv 解析只读行情接口允许的来源列表（逗号分隔，不使用通配符）。
