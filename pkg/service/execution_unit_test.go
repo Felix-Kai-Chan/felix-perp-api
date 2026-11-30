@@ -134,6 +134,32 @@ func TestGTCExecution_IOCExecutesAndReleasesRemainder(t *testing.T) {
 	}
 }
 
+func TestGTCExecution_IOCSTPPersistsCancellation(t *testing.T) {
+	order := unitClaimedOrder()
+	order.TIF = obtypes.TimeInForceIOC
+	storePort := &stubExecStore{}
+	marginPort := &stubMargin{}
+	match := &stubMatch{stp: true, qty: big.NewInt(10)}
+	exec := NewGTCExecution(marginPort, match, storePort, nil, nil, nil)
+
+	got, err := exec.Execute(context.Background(), order)
+	if err != nil {
+		t.Fatalf("IOC STP execute: %v", err)
+	}
+	if got.Status != ExecutionStatusCancelled || !got.StoppedBySTP || got.EnteredBook {
+		t.Fatalf("IOC STP result wrong: %+v", got)
+	}
+	// 回归点：IOC 撞 STP 时必须持久化一条取消事件，把 orders 行从 CLAIMED 落成
+	// CANCELLED，与返回一致；否则 OrderFillConsistency 会报 "result CANCELLED but
+	// db status CLAIMED"（500）。此前该分支漏了 commit，正是线上 IOC 500 的根因。
+	if storePort.commitCall != 1 {
+		t.Fatalf("IOC STP must persist exactly one cancel event, got %d", storePort.commitCall)
+	}
+	if marginPort.releaseCalls != 1 {
+		t.Fatalf("IOC STP must release remainder once, got %d", marginPort.releaseCalls)
+	}
+}
+
 func TestGTCExecution_ReserveBeforeMatch(t *testing.T) {
 	marginPort := &stubMargin{reserveErr: marginErrInsufficient}
 	match := &stubMatch{}

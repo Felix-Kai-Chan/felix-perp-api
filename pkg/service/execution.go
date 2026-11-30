@@ -258,6 +258,13 @@ func (e *GTCExecution) executeIOC(ctx context.Context, order *ClaimedOrder, obOr
 
 	// IOC：余量全部取消，释放剩余预留。
 	if obOrder.Status == obtypes.StatusCancelled {
+		// STP 终止的 taker：必须先把 orders 行从 CLAIMED 落成 CANCELLED，
+		// 与接口返回的 CANCELLED 一致，否则 OrderFillConsistency 会判定
+		// "result CANCELLED but db status CLAIMED" 为不确定执行（500）。
+		// 这与 executeGTC 的 STP 分支保持对称：先持久化取消事件，再释放预留。
+		if _, err := e.store.Commit(ctx, store.CancelEventOf(order.ID)); err != nil {
+			return nil, fmt.Errorf("%w: persist STP cancellation: %v", ErrExecutionUncertain, err)
+		}
 		if err := e.margin.ReleaseCancel(ctx, order.ID, fmt.Sprintf(margin.IdemReleaseCancel, order.ID)); err != nil && !errors.Is(err, margin.ErrAlreadyReleased) {
 			return nil, fmt.Errorf("%w: release STP remainder: %v", ErrExecutionUncertain, err)
 		}
