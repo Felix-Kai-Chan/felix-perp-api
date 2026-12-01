@@ -294,3 +294,71 @@ func isUndefinedTableErr(err error) bool {
 }
 
 var _ FillReader = (*OrderQueryService)(nil)
+
+// ListSettlements 返回最近的 relayer 结算作业（最新先行）。
+func (q *OrderQueryService) ListSettlements(ctx context.Context, limit int) ([]types.SettlementJobView, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+	rows, err := q.db.QueryContext(ctx, `
+		SELECT fill_id, status, tx_hash, block_number, price, qty, maker, taker, last_error, updated_at
+		FROM relayer_jobs
+		ORDER BY updated_at DESC
+		LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []types.SettlementJobView
+	for rows.Next() {
+		var v types.SettlementJobView
+		var block sql.NullInt64
+		var tx, lastErr sql.NullString
+		var updated time.Time
+		if err := rows.Scan(&v.FillID, &v.Status, &tx, &block, &v.Price, &v.Qty, &v.Maker, &v.Taker, &lastErr, &updated); err != nil {
+			return nil, err
+		}
+		if tx.Valid {
+			v.TxHash = tx.String
+		}
+		if block.Valid {
+			n := block.Int64
+			v.BlockNumber = &n
+		}
+		if lastErr.Valid {
+			v.LastError = lastErr.String
+		}
+		v.UpdatedAt = updated.Format(time.RFC3339)
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// SettlementStats 返回 relayer 作业状态分布。
+func (q *OrderQueryService) SettlementStats(ctx context.Context) (types.SettlementStats, error) {
+	stats := types.SettlementStats{}
+	rows, err := q.db.QueryContext(ctx, `SELECT status, COUNT(*) FROM relayer_jobs GROUP BY status`)
+	if err != nil {
+		return stats, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var status string
+		var n int
+		if err := rows.Scan(&status, &n); err != nil {
+			return stats, err
+		}
+		stats.Total += n
+		switch status {
+		case "PENDING":
+			stats.Pending += n
+		case "SUBMITTED":
+			stats.Submitted += n
+		case "CONFIRMED":
+			stats.Confirmed += n
+		case "FAILED":
+			stats.Failed += n
+		}
+	}
+	return stats, rows.Err()
+}

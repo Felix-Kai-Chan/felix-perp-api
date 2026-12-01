@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/store"
 	obtypes "github.com/chantrumps/felix-perp-core/felix-perp-orderbook/pkg/types"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 )
 
 const scale = 1e8
@@ -61,6 +63,8 @@ type QueryGateway interface {
 	GetOrder(ctx context.Context, orderID, user string) (*types.OrderView, error)
 	ListUserFills(ctx context.Context, user, orderID, cursor string, limit int) ([]types.FillView, string, error)
 	GetFillSettlement(ctx context.Context, fillID int64) (*types.SettlementView, error)
+	ListSettlements(ctx context.Context, limit int) ([]types.SettlementJobView, error)
+	SettlementStats(ctx context.Context) (types.SettlementStats, error)
 }
 
 // CommandGateway 是 API 对 Service 层的写契约。
@@ -145,6 +149,8 @@ func (s *Server) RegisterMux(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/orders/{id}", s.handleGetOrder)
 	mux.HandleFunc("GET /api/fills", s.handleListFills)
 	mux.HandleFunc("GET /api/fills/{id}/settlement", s.handleFillSettlement)
+	mux.HandleFunc("GET /api/settlements", s.handleListSettlements)
+	mux.HandleFunc("GET /api/relayer", s.handleRelayer)
 	mux.HandleFunc("GET /api/depth", s.handleDepth)
 	mux.HandleFunc("GET /api/margin", s.handleMargin)
 	mux.HandleFunc("GET /api/account", s.handleAccount)
@@ -262,6 +268,58 @@ func (s *Server) handleFillSettlement(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(settlement)
+}
+
+func (s *Server) handleListSettlements(w http.ResponseWriter, r *http.Request) {
+	limit := parseLimitParam(r.URL.Query().Get("limit"))
+	items, err := s.svc.ListSettlements(r.Context(), limit)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"settlements": items})
+}
+
+func explorerForChain(chainID int64) string {
+	if chainID == 11155111 {
+		return "https://sepolia.etherscan.io"
+	}
+	return "https://etherscan.io"
+}
+
+func relayerAddressFromEnv() string {
+	pk := strings.TrimSpace(os.Getenv("RELAYER_PK"))
+	if pk == "" {
+		return ""
+	}
+	key, err := crypto.HexToECDSA(strings.TrimPrefix(pk, "0x"))
+	if err != nil {
+		return ""
+	}
+	return crypto.PubkeyToAddress(key.PublicKey).Hex()
+}
+
+func (s *Server) handleRelayer(w http.ResponseWriter, r *http.Request) {
+	chainID, _ := strconv.ParseInt(strings.TrimSpace(os.Getenv("CHAIN_ID")), 10, 64)
+	stats, err := s.svc.SettlementStats(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	info := types.RelayerInfo{
+		ChainID:  chainID,
+		Explorer: explorerForChain(chainID),
+		Contracts: types.ContractAddrs{
+			Dex:        strings.TrimSpace(os.Getenv("DEX_ADDR")),
+			MarkOracle: strings.TrimSpace(os.Getenv("MARK_ORACLE_ADDR")),
+			Usdt:       strings.TrimSpace(os.Getenv("USDT_ADDR")),
+			Relayer:    relayerAddressFromEnv(),
+		},
+		Stats: stats,
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(info)
 }
 
 // ---------- 下单 ----------

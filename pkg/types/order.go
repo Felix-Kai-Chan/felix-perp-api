@@ -218,3 +218,42 @@ func tifCode(tif string) uint8 {
 		return 0
 	}
 }
+
+// SettlementJobView 是 relayer 结算作业的追踪视图（用于 /api/settlements 列表）。
+type SettlementJobView struct {
+	FillID      int64  `json:"fill_id"`
+	Status      string `json:"status"`
+	TxHash      string `json:"tx_hash"`
+	BlockNumber *int64 `json:"block_number,omitempty"`
+	Price       string `json:"price"`
+	Qty         string `json:"qty"`
+	Maker       string `json:"maker"`
+	Taker       string `json:"taker"`
+	LastError   string `json:"last_error,omitempty"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+// SettlementStats 是 relayer 作业状态分布。
+type SettlementStats struct {
+	Pending   int `json:"pending"`
+	Submitted int `json:"submitted"`
+	Confirmed int `json:"confirmed"`
+	Failed    int `json:"failed"`
+	Total     int `json:"total"`
+}
+
+// ContractAddrs 是链上合约地址概览（用于 /api/relayer）。
+type ContractAddrs struct {
+	Dex        string `json:"dex"`
+	MarkOracle string `json:"mark_oracle"`
+	Usdt       string `json:"usdt"`
+	Relayer    string `json:"relayer"`
+}
+
+// RelayerInfo 是 relayer 链/合约与结算统计概览。
+type RelayerInfo struct {
+	ChainID   int64           `json:"chain_id"`
+	Explorer  string          `json:"explorer"`
+	Contracts ContractAddrs   `json:"contracts"`
+	Stats     SettlementStats `json:"stats"`
+}
