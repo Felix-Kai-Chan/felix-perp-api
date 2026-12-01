@@ -91,6 +91,19 @@ type DepositLister interface {
 	ListByUser(ctx context.Context, user string, limit int) ([]depositsync.DepositRecord, error)
 }
 
+// TradeConfig 是 BTC-PERP 下单 EIP-712 签名所需的链上身份，全部来自后端
+// 部署配置（config.yaml 的 dex 段）。前端通过 GET /api/trade/config 自动读取，
+// 不再依赖构建期 VITE_ 环境变量。
+// verifying_contract 必须与验签器使用的一致，否则签名无法通过验证。
+type TradeConfig struct {
+	ChainID           int64  `json:"chain_id"`
+	VerifyingContract string `json:"verifying_contract"`
+	BaseToken         string `json:"base_token"`
+	QuoteToken        string `json:"quote_token"`
+	Taker             string `json:"taker"`
+	FeeRate           string `json:"fee_rate"`
+}
+
 // Server HTTP API。所有写操作（下单/撤单）统一进入 Service；读操作（深度/保证金）
 // 直接查 orderbook 与 margin manager。
 type Server struct {
@@ -103,6 +116,7 @@ type Server struct {
 	market   MarketDataProvider
 	bots     BotStore
 	deposits DepositLister
+	trade    *TradeConfig
 
 	session         *auth.Session
 	requireReadAuth bool
@@ -142,6 +156,9 @@ func (s *Server) SetBotStore(b BotStore) { s.bots = b }
 // SetDeposits 注入链上充值事件读取器；未注入时 /api/deposits 返回 503。
 func (s *Server) SetDeposits(d DepositLister) { s.deposits = d }
 
+// SetTradeConfig 注入 BTC-PERP 下单签名所需的链上身份；未注入时 /api/trade/config 返回 503。
+func (s *Server) SetTradeConfig(tc *TradeConfig) { s.trade = tc }
+
 func (s *Server) RegisterMux(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/orders", s.handleOrders)
 	mux.HandleFunc("DELETE /api/orders", s.handleCancel)
@@ -157,6 +174,7 @@ func (s *Server) RegisterMux(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/ledger", s.handleLedger)
 	mux.HandleFunc("GET /api/deposits", s.handleDeposits)
 	mux.HandleFunc("GET /api/price", s.handlePrice)
+	mux.HandleFunc("GET /api/trade/config", s.handleTradeConfig)
 	mux.HandleFunc("GET /api/bots", s.handleListBots)
 	mux.HandleFunc("GET /api/bots/{id}", s.handleGetBot)
 	mux.HandleFunc("PUT /api/bots/{id}", s.handleUpdateBot)
@@ -748,6 +766,17 @@ func (s *Server) handlePrice(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
+}
+
+// handleTradeConfig 返回 BTC-PERP 下单所需的链上身份（来自后端部署配置）。
+// 前端据此自动读取 DEX / base / quote token，免去构建期环境变量。
+func (s *Server) handleTradeConfig(w http.ResponseWriter, r *http.Request) {
+	if s.trade == nil {
+		http.Error(w, "trade config not configured", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(s.trade)
 }
 
 // format1e8

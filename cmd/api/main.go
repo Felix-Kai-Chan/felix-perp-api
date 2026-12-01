@@ -151,6 +151,25 @@ func main() {
 	apiSrv := api.New(gw)
 	apiSrv.SetStore(ob, marginMgr, st)
 
+	// BTC-PERP 下单签名所需的链上身份：直接取自 config.yaml 的 dex 段，
+	// 供前端 GET /api/trade/config 自动读取，避免构建期环境变量与后端不一致。
+	tradeTaker := strings.TrimSpace(os.Getenv("FELIX_TAKER_ADDR"))
+	if tradeTaker == "" {
+		tradeTaker = cfg.Dex.ContractAddress
+	}
+	tradeFeeRate := strings.TrimSpace(os.Getenv("FELIX_FEE_RATE"))
+	if tradeFeeRate == "" {
+		tradeFeeRate = "0"
+	}
+	apiSrv.SetTradeConfig(&api.TradeConfig{
+		ChainID:           cfg.Dex.ChainID,
+		VerifyingContract: cfg.Dex.ContractAddress,
+		BaseToken:         cfg.Dex.BaseToken,
+		QuoteToken:        cfg.Dex.QuoteToken,
+		Taker:             tradeTaker,
+		FeeRate:           tradeFeeRate,
+	})
+
 	// ---- 只读接口鉴权：钱包签名登录 -> 短期 token ----
 	authSecret := []byte(strings.TrimSpace(os.Getenv("AUTH_TOKEN_SECRET")))
 	if len(authSecret) == 0 {
