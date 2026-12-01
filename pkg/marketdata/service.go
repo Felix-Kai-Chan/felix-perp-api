@@ -134,11 +134,11 @@ func (s *Service) List(ctx context.Context, marketType string) (*MarketList, err
 	}
 
 	list := &MarketList{
-		Type:      normalized,
-		UpdatedAt: nowMillis(s.now()),
-		Count:     len(items),
-		Items:     items,
-		Stale:     !anyPrice,
+		Type:        normalized,
+		UpdatedAt:   nowMillis(s.now()),
+		Count:       len(items),
+		Items:       items,
+		Stale:       !anyPrice,
 		Unavailable: !anyPrice,
 	}
 	if !anyPrice {
@@ -352,7 +352,7 @@ func (s *Service) Candles(ctx context.Context, rawSymbol, rawInterval string, li
 		return out, nil
 	}
 	out.Candles = rows
-	out.Source = "alpaca"
+	out.Source = s.stocks.Status(ctx).Provider
 	out.DelaySeconds = delay
 	out.UpdatedAt = rows[len(rows)-1].T
 	return out, nil

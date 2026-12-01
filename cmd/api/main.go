@@ -197,7 +197,10 @@ func main() {
 		_, coverage, note := provider.Capabilities()
 		log.Printf("[market] stock provider=alpaca coverage=%s (%s)", coverage, note)
 	} else {
-		log.Printf("[market] stock provider not configured (set STOCK_DATA_PROVIDER=alpaca and ALPACA_KEY_ID / ALPACA_SECRET)")
+		// Alpaca 未配置：使用无密钥 Yahoo Finance 回退，保证美股个股报价与 K 线可用；
+		// 指数仍需 Nasdaq 授权，保持不可用。
+		marketSvc.SetStocksProvider(stocks.NewYahoo())
+		log.Printf("[market] stock provider=yahoo (fallback, no API key); set ALPACA_KEY_ID / ALPACA_SECRET to use Alpaca")
 	}
 	apiSrv.SetMarketData(marketSvc)
 	log.Printf("[market] crypto market data source: %s", marketBaseURLForLog())
