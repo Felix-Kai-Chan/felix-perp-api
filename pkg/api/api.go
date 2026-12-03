@@ -506,6 +506,7 @@ type marginItem struct {
 	UserAddr          string  `json:"user_addr"`
 	Side              string  `json:"side"`
 	Qty               float64 `json:"qty"`
+	Qty1e18           string  `json:"qty_1e18"`
 	AvgPrice          float64 `json:"avg_price"`
 	NotionalValue     string  `json:"notional_value"`
 	InitialMargin     string  `json:"initial_margin"`
@@ -580,6 +581,7 @@ func (s *Server) handleMargin(w http.ResponseWriter, r *http.Request) {
 			UserAddr:          p.User,
 			Side:              p.Side.String(),
 			Qty:               fromOnChain(p.Qty),
+			Qty1e18:           new(big.Int).Mul(p.Qty, e10).String(),
 			AvgPrice:          fromOnChain(p.AvgPrice),
 			NotionalValue:     res.NotionalValue.String(),
 			InitialMargin:     res.InitialMargin.String(),
