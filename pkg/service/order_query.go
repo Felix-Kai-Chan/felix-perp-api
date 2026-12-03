@@ -295,28 +295,44 @@ func isUndefinedTableErr(err error) bool {
 
 var _ FillReader = (*OrderQueryService)(nil)
 
-// ListSettlements 返回最近的 relayer 结算作业（最新先行）。
-func (q *OrderQueryService) ListSettlements(ctx context.Context, limit int) ([]types.SettlementJobView, error) {
+// ListSettlements 返回 relayer 结算作业（最新先行），支持 (updated_at,fill_id) 游标分页，
+// 可翻页查询全部记录。next_cursor 为空表示已到末页。
+func (q *OrderQueryService) ListSettlements(ctx context.Context, cursor string, limit int) ([]types.SettlementJobView, string, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
+	curTime, curID, err := decodeSettlementCursor(cursor)
+	if err != nil {
+		return nil, "", err
+	}
+	args := []any{limit + 1}
+	where := ""
+	if !curTime.IsZero() {
+		args = append(args, curTime, curID)
+		where = fmt.Sprintf(" WHERE (updated_at,fill_id) < ($%d::timestamptz,$%d)", len(args)-1, len(args))
+	}
 	rows, err := q.db.QueryContext(ctx, `
 		SELECT fill_id, status, tx_hash, block_number, price, qty, maker, taker, last_error, updated_at
-		FROM relayer_jobs
-		ORDER BY updated_at DESC
-		LIMIT $1`, limit)
+		FROM relayer_jobs`+where+`
+		ORDER BY updated_at DESC, fill_id DESC
+		LIMIT $1`, args...)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer rows.Close()
-	var out []types.SettlementJobView
+	out := make([]types.SettlementJobView, 0, limit+1)
+	type rawRec struct {
+		updated time.Time
+		fillID  int64
+	}
+	raw := make([]rawRec, 0, limit+1)
 	for rows.Next() {
 		var v types.SettlementJobView
 		var block sql.NullInt64
 		var tx, lastErr sql.NullString
 		var updated time.Time
 		if err := rows.Scan(&v.FillID, &v.Status, &tx, &block, &v.Price, &v.Qty, &v.Maker, &v.Taker, &lastErr, &updated); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if tx.Valid {
 			v.TxHash = tx.String
@@ -330,8 +346,18 @@ func (q *OrderQueryService) ListSettlements(ctx context.Context, limit int) ([]t
 		}
 		v.UpdatedAt = updated.Format(time.RFC3339)
 		out = append(out, v)
+		raw = append(raw, rawRec{updated, v.FillID})
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, "", err
+	}
+	next := ""
+	if len(out) > limit {
+		out = out[:limit]
+		last := raw[limit-1]
+		next = encodeSettlementCursor(last.updated, last.fillID)
+	}
+	return out, next, nil
 }
 
 // SettlementStats 返回 relayer 作业状态分布。

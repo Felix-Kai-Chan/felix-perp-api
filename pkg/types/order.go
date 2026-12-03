@@ -219,6 +219,61 @@ func tifCode(tif string) uint8 {
 	}
 }
 
+// AllOrderView 是 Orders 页面列表项（跨全部钱包，只读）。
+// Role 由 fills 聚合推断：MAKER / TAKER / BOTH / UNFILLED。
+// Order ID 实为 client_order_id（订单业务主键），按真实含义直接展示。
+// 金额/价格/数量均为 1e8 精度整数串；符号固定 BTC-PERP。
+type AllOrderView struct {
+	OrderID      string `json:"order_id"`
+	Wallet       string `json:"wallet"`
+	Role         string `json:"role"`
+	Symbol       string `json:"symbol"`
+	Side         string `json:"side"`
+	Price        string `json:"price"`
+	OriginalQty  string `json:"original_qty"`
+	FilledQty    string `json:"filled_qty"`
+	RemainingQty string `json:"remaining_qty"`
+	Status       string `json:"status"`
+	TIF          string `json:"tif"`
+	CreatedAt    string `json:"created_at"`
+	UpdatedAt    string `json:"updated_at"`
+}
+
+// OrderDetailView 是单笔订单的完整详情（不返回完整 signature）。
+type OrderDetailView struct {
+	OrderID      string          `json:"order_id"`
+	Wallet       string          `json:"wallet"`
+	Role         string          `json:"role"`
+	Symbol       string          `json:"symbol"`
+	Side         string          `json:"side"`
+	Price        string          `json:"price"`
+	OriginalQty  string          `json:"original_qty"`
+	FilledQty    string          `json:"filled_qty"`
+	RemainingQty string          `json:"remaining_qty"`
+	Status       string          `json:"status"`
+	TIF          string          `json:"tif"`
+	Nonce        string          `json:"nonce"`
+	Expiry       int64           `json:"expiry"`
+	FeeRate      string          `json:"fee_rate"`
+	IsLong       bool            `json:"is_long"`
+	CreatedAt    string          `json:"created_at"`
+	Fills        []OrderFillView `json:"fills"`
+}
+
+// OrderFillView 是订单详情里的一笔关联成交（含链上结算状态）。
+// Role 表示本订单在该笔成交中的角色（MAKER / TAKER）。
+type OrderFillView struct {
+	FillID         int64   `json:"fill_id"`
+	Role           string  `json:"role"`
+	Price          string  `json:"price"`
+	Qty            string  `json:"qty"`
+	CreatedAt      string  `json:"created_at"`
+	SettlementStat string  `json:"settlement_status"`
+	TxHash         *string `json:"tx_hash,omitempty"`
+	BlockNumber    *int64  `json:"block_number,omitempty"`
+	ConfirmedAt    *string `json:"confirmed_at,omitempty"`
+}
+
 // SettlementJobView 是 relayer 结算作业的追踪视图（用于 /api/settlements 列表）。
 type SettlementJobView struct {
 	FillID      int64  `json:"fill_id"`

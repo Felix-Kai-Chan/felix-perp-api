@@ -59,6 +59,22 @@ func (g *formalGatewayAPI) GetFillSettlement(ctx context.Context, fillID int64) 
 	return g.query.GetFillSettlement(ctx, fillID)
 }
 
+func (g *formalGatewayAPI) ListSettlements(ctx context.Context, cursor string, limit int) ([]types.SettlementJobView, string, error) {
+	return g.query.ListSettlements(ctx, cursor, limit)
+}
+
+func (g *formalGatewayAPI) SettlementStats(ctx context.Context) (types.SettlementStats, error) {
+	return g.query.SettlementStats(ctx)
+}
+
+func (g *formalGatewayAPI) ListAllOrders(ctx context.Context, f service.ListAllOrderFilter, cursor string, limit int) ([]types.AllOrderView, string, error) {
+	return g.query.ListAllOrders(ctx, f, cursor, limit)
+}
+
+func (g *formalGatewayAPI) GetOrderDetail(ctx context.Context, orderID string) (*types.OrderDetailView, error) {
+	return g.query.GetOrderDetail(ctx, orderID)
+}
+
 var _ serviceGateway = (*formalGatewayAPI)(nil)
 
 type serviceGateway interface {

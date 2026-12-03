@@ -63,8 +63,11 @@ type QueryGateway interface {
 	GetOrder(ctx context.Context, orderID, user string) (*types.OrderView, error)
 	ListUserFills(ctx context.Context, user, orderID, cursor string, limit int) ([]types.FillView, string, error)
 	GetFillSettlement(ctx context.Context, fillID int64) (*types.SettlementView, error)
-	ListSettlements(ctx context.Context, limit int) ([]types.SettlementJobView, error)
+	ListSettlements(ctx context.Context, cursor string, limit int) ([]types.SettlementJobView, string, error)
 	SettlementStats(ctx context.Context) (types.SettlementStats, error)
+	// ListAllOrders / GetOrderDetail 是 Orders 页面（跨钱包只读）的全量查询入口。
+	ListAllOrders(ctx context.Context, f service.ListAllOrderFilter, cursor string, limit int) ([]types.AllOrderView, string, error)
+	GetOrderDetail(ctx context.Context, orderID string) (*types.OrderDetailView, error)
 }
 
 // CommandGateway 是 API 对 Service 层的写契约。
@@ -163,7 +166,9 @@ func (s *Server) RegisterMux(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/orders", s.handleOrders)
 	mux.HandleFunc("DELETE /api/orders", s.handleCancel)
 	mux.HandleFunc("GET /api/orders", s.handleListOrders)
+	mux.HandleFunc("GET /api/orders/all", s.handleListAllOrders)
 	mux.HandleFunc("GET /api/orders/{id}", s.handleGetOrder)
+	mux.HandleFunc("GET /api/orders/{id}/detail", s.handleGetOrderDetail)
 	mux.HandleFunc("GET /api/fills", s.handleListFills)
 	mux.HandleFunc("GET /api/fills/{id}/settlement", s.handleFillSettlement)
 	mux.HandleFunc("GET /api/settlements", s.handleListSettlements)
@@ -289,14 +294,58 @@ func (s *Server) handleFillSettlement(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListSettlements(w http.ResponseWriter, r *http.Request) {
-	limit := parseLimitParam(r.URL.Query().Get("limit"))
-	items, err := s.svc.ListSettlements(r.Context(), limit)
+	q := r.URL.Query()
+	limit := parseLimitParam(q.Get("limit"))
+	items, next, err := s.svc.ListSettlements(r.Context(), strings.TrimSpace(q.Get("cursor")), limit)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		code := http.StatusInternalServerError
+		if errors.Is(err, service.ErrInvalidCursor) {
+			code = http.StatusBadRequest
+		}
+		http.Error(w, err.Error(), code)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"settlements": items})
+	json.NewEncoder(w).Encode(map[string]any{"settlements": items, "next_cursor": next})
+}
+
+// handleListAllOrders 是全量订单只读列表（跨所有钱包），供 Orders 页面使用。
+// 不做用户级隔离（本项目无独立管理员体系，管理者即操作者），仅返回订单元数据。
+func (s *Server) handleListAllOrders(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	f := service.ListAllOrderFilter{
+		OrderID:  strings.TrimSpace(q.Get("order_id")),
+		Wallet:   strings.TrimSpace(q.Get("wallet")),
+		Statuses: q["status"],
+		Side:     strings.TrimSpace(q.Get("side")),
+		Role:     strings.TrimSpace(q.Get("role")),
+		StartAt:  strings.TrimSpace(q.Get("start_time")),
+		EndAt:    strings.TrimSpace(q.Get("end_time")),
+		Symbol:   strings.TrimSpace(q.Get("symbol")),
+	}
+	orders, next, err := s.svc.ListAllOrders(r.Context(), f, strings.TrimSpace(q.Get("cursor")), parseLimitParam(q.Get("limit")))
+	if err != nil {
+		http.Error(w, err.Error(), queryErrorCode(err))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"orders": orders, "next_cursor": next})
+}
+
+// handleGetOrderDetail 返回单笔订单完整详情（含关联 Fill 与结算状态），不返回完整签名。
+func (s *Server) handleGetOrderDetail(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		http.Error(w, "order id required", http.StatusBadRequest)
+		return
+	}
+	detail, err := s.svc.GetOrderDetail(r.Context(), id)
+	if err != nil {
+		http.Error(w, err.Error(), queryErrorCode(err))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(detail)
 }
 
 func explorerForChain(chainID int64) string {
@@ -764,6 +813,19 @@ func (s *Server) handlePrice(w http.ResponseWriter, r *http.Request) {
 		resp["warning"] = "mark price is stale or not yet initialized"
 	}
 
+	// 追加实时 Index Price（来自只读行情服务 / Binance 现货实时价）。
+	// 仅供 bot 以“实时价”作为下单参考；mark price 仍是保证金/强平/结算的权威来源，不受影响。
+	if s.market != nil {
+		if q, qerr := s.market.Ticker(r.Context(), "BTC-PERP"); qerr == nil && q != nil && !q.Stale && q.Price != "" {
+			if idx1e8, perr := parseDecimal1e8(q.Price); perr == nil {
+				resp["index_price"] = format1e8(idx1e8)
+				resp["index_price_1e8"] = idx1e8.String()
+				resp["index_price_1e18"] = new(big.Int).Mul(idx1e8, e10).String()
+				resp["index_source"] = q.Source
+			}
+		}
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
 }
@@ -846,6 +908,46 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(out)
+}
+
+// parseDecimal1e8 把 “59483.44000000” 形式的十进制字符串解析为 1e8 精度整数（纯整数运算）。
+func parseDecimal1e8(s string) (*big.Int, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, errors.New("empty price")
+	}
+	if strings.HasPrefix(s, "-") {
+		return nil, errors.New("negative price not allowed")
+	}
+	intPart := s
+	fracPart := ""
+	if i := strings.IndexByte(s, '.'); i >= 0 {
+		intPart = s[:i]
+		fracPart = s[i+1:]
+	}
+	if intPart == "" {
+		intPart = "0"
+	}
+	if len(fracPart) > 8 {
+		fracPart = fracPart[:8]
+	}
+	for len(fracPart) < 8 {
+		fracPart += "0"
+	}
+	iv, ok := new(big.Int).SetString(intPart, 10)
+	if !ok {
+		return nil, errors.New("invalid integer part")
+	}
+	fv, ok := new(big.Int).SetString(fracPart, 10)
+	if !ok {
+		return nil, errors.New("invalid fraction part")
+	}
+	res := new(big.Int).Mul(iv, e8)
+	res.Add(res, fv)
+	if res.Sign() <= 0 {
+		return nil, errors.New("price not positive")
+	}
+	return res, nil
 }
 
 // format1e8 把 1e8 精度的整数格式化为带 8 位小数的十进制字符串（纯整数运算）。
