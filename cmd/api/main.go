@@ -17,6 +17,7 @@ import (
 	"github.com/chantrumps/felix-perp-api/pkg/api"
 	"github.com/chantrumps/felix-perp-api/pkg/auth"
 	"github.com/chantrumps/felix-perp-api/pkg/depositsync"
+	"github.com/chantrumps/felix-perp-api/pkg/keeper"
 	"github.com/chantrumps/felix-perp-api/pkg/margin"
 	"github.com/chantrumps/felix-perp-api/pkg/marketdata"
 	"github.com/chantrumps/felix-perp-api/pkg/marketdata/stocks"
@@ -30,6 +31,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/joho/godotenv"
+	"github.com/redis/go-redis/v9"
 
 	"felix-perp-engine/pkg/contracts"
 	"felix-perp-engine/pkg/price"
@@ -225,7 +227,7 @@ func main() {
 	log.Printf("[market] crypto market data source: %s", marketBaseURLForLog())
 
 	// ---- 标记价格预言机只读绑定（供 /api/margin 与 /api/price 使用） ----
-	// MARK_ORACLE_ADDR 来自环境变量（不修改任何 .env 文件；若未配置，相关接口返回 503）。
+	// MARK_ORACLE_ADDR 来自环境变量；未配置时相关接口返回 503。
 	if markOracleAddr := os.Getenv("MARK_ORACLE_ADDR"); markOracleAddr != "" && common.IsHexAddress(markOracleAddr) {
 		rpcURL := os.Getenv("RPC_URL")
 		if rpcURL == "" {
@@ -246,6 +248,57 @@ func main() {
 		}
 	} else {
 		log.Printf("[api] MARK_ORACLE_ADDR not set; /api/margin and /api/price will return 503")
+	}
+
+	// ---- Keeper 盈利只读接口（opt-in，KEEPER_PROFIT_ENABLE=1） ----
+	// 后台刷新 -> Redis，请求路径只读缓存、不碰 RPC，避免限流导致 503。
+	if os.Getenv("KEEPER_PROFIT_ENABLE") == "1" {
+		krpc := os.Getenv("KEEPER_RPC_URL")
+		if krpc == "" {
+			krpc = os.Getenv("RPC_URL")
+		}
+		if krpc == "" {
+			krpc = "http://localhost:8545"
+		}
+		chunk := uint64(0)
+		if v := os.Getenv("KEEPER_LOG_CHUNK"); v != "" {
+			if n, e := strconv.ParseUint(v, 10, 64); e == nil && n > 0 {
+				chunk = n
+			}
+		}
+		if chunk == 0 {
+			chunk = 10
+		}
+		startBlock := uint64(0)
+		if v := os.Getenv("KEEPER_START_BLOCK"); v != "" {
+			if n, e := strconv.ParseUint(v, 10, 64); e == nil {
+				startBlock = n
+			}
+		}
+		maxBlocks := uint64(0)
+		if v := os.Getenv("KEEPER_MAX_BLOCKS"); v != "" {
+			if n, e := strconv.ParseUint(v, 10, 64); e == nil {
+				maxBlocks = n
+			}
+		}
+		ks, kerr := keeper.NewSource(krpc, dexAddr, chunk, 4, 30*time.Second)
+		if kerr != nil {
+			log.Printf("[api] keeper source unavailable: %v", kerr)
+		} else {
+			defer ks.Close()
+			apiSrv.SetKeeperSource(ks)
+			redisAddr := os.Getenv("REDIS_ADDR")
+			if redisAddr == "" {
+				redisAddr = "localhost:6379"
+			}
+			rdb := redis.NewClient(&redis.Options{Addr: redisAddr})
+			cacheTTL := 5 * time.Minute
+			kc := keeper.NewCache(ks, startBlock, maxBlocks, 200, rdb, cacheTTL)
+			apiSrv.SetKeeperCache(kc)
+			go kc.RunRefresher(ctx, 30*time.Second)
+			log.Printf("[api] keeper cache refresher started (redis=%s, ttl=%s, start_block=%d, max_blocks=%d, chunk=%d)",
+				redisAddr, cacheTTL, startBlock, maxBlocks, chunk)
+		}
 	}
 
 	mux := http.NewServeMux()

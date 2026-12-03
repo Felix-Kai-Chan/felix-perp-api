@@ -121,6 +121,9 @@ type Server struct {
 	deposits DepositLister
 	trade    *TradeConfig
 
+	keepers  KeeperProfitSource
+	keeperCache KeeperCacheReader
+
 	session         *auth.Session
 	requireReadAuth bool
 
@@ -183,6 +186,8 @@ func (s *Server) RegisterMux(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/bots", s.handleListBots)
 	mux.HandleFunc("GET /api/bots/{id}", s.handleGetBot)
 	mux.HandleFunc("PUT /api/bots/{id}", s.handleUpdateBot)
+	mux.HandleFunc("GET /api/keepers/summary", s.handleKeeperSummary)
+	mux.HandleFunc("GET /api/keepers/liquidated", s.handleKeeperLiquidations)
 	// 只读行情（Stage 3）：与交易链路完全隔离，不写入任何账本或链上状态。
 	mux.HandleFunc("GET /api/markets", s.handleMarkets)
 	mux.HandleFunc("GET /api/markets/status", s.handleMarketStatus)
