@@ -5,3 +5,7 @@
 # compiled binaries
 /api
 /r5b_dev_tool
+
+# local scratch
+*.tmp
+
