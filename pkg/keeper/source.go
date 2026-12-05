@@ -2,6 +2,7 @@ package keeper
 
 import (
 	"context"
+	"os"
 	"errors"
 	"fmt"
 	"math/big"
@@ -13,7 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/ethclient"
+	"felix-perp-engine/pkg/rpcx"
 
 	"felix-perp-engine/pkg/contracts"
 )
@@ -65,7 +66,7 @@ type cacheEntry struct {
 
 // Source reads Liquidated / FundingSettled events from Sepolia (read-only).
 type Source struct {
-	client *ethclient.Client
+	client *rpcx.Failover
 	dex    common.Address
 	chunk  uint64
 	conc   int
@@ -76,7 +77,16 @@ type Source struct {
 }
 
 func NewSource(rpcURL string, dexAddr common.Address, chunk uint64, concurrency int, ttl time.Duration) (*Source, error) {
-	c, err := ethclient.Dial(rpcURL)
+	var urls []string
+	if rpcURL != "" {
+		urls = append(urls, rpcURL)
+	}
+	for _, u := range strings.Split(os.Getenv("RPC_URL_FALLBACK"), ",") {
+		if t := strings.TrimSpace(u); t != "" {
+			urls = append(urls, t)
+		}
+	}
+	c, err := rpcx.New(context.Background(), urls)
 	if err != nil {
 		return nil, fmt.Errorf("dial rpc: %w", err)
 	}
@@ -92,7 +102,7 @@ func NewSource(rpcURL string, dexAddr common.Address, chunk uint64, concurrency 
 	return &Source{client: c, dex: dexAddr, chunk: chunk, conc: concurrency, ttl: ttl, cache: map[string]cacheEntry{}}, nil
 }
 
-func (s *Source) Close() error { return nil }
+func (s *Source) Close() error { s.client.Close(); return nil }
 
 func (s *Source) LatestBlock(ctx context.Context) (uint64, error) {
 	h, err := s.client.HeaderByNumber(ctx, nil)
@@ -455,7 +465,7 @@ func (s *Source) ProfitFundingSummary(ctx context.Context, fromBlock, toBlock ui
 	return out, nil
 }
 
-func txSender(ctx context.Context, client *ethclient.Client, hash common.Hash) string {
+func txSender(ctx context.Context, client *rpcx.Failover, hash common.Hash) string {
 	tx, _, err := client.TransactionByHash(ctx, hash)
 	if err != nil || tx == nil {
 		return ""
@@ -483,7 +493,7 @@ func senderFilterHex(a common.Address) string {
 }
 
 // ScanRange clamps a requested scan width to maxBlocks and returns (from,to).
-func ScanRange(ctx context.Context, client *ethclient.Client, startBlock, maxBlocks uint64) (uint64, uint64, error) {
+func ScanRange(ctx context.Context, client *rpcx.Failover, startBlock, maxBlocks uint64) (uint64, uint64, error) {
 	if startBlock == 0 {
 		return 0, 0, errors.New("KEEPER_START_BLOCK is required")
 	}
