@@ -127,6 +127,8 @@ type Server struct {
 	session         *auth.Session
 	requireReadAuth bool
 
+	botProc *BotProcessManager
+
 	mux *http.ServeMux
 }
 
@@ -138,7 +140,11 @@ var (
 )
 
 func New(svc OrderGateway) *Server {
-	return &Server{svc: svc, mux: http.NewServeMux()}
+	return &Server{
+		svc:     svc,
+		mux:     http.NewServeMux(),
+		botProc: NewBotProcessManager(resolveBotsDir(), "run"),
+	}
 }
 
 func (s *Server) SetStore(ob *book.Orderbook, mgr *margin.Manager, st *store.Store) {
@@ -186,6 +192,9 @@ func (s *Server) RegisterMux(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/bots", s.handleListBots)
 	mux.HandleFunc("GET /api/bots/{id}", s.handleGetBot)
 	mux.HandleFunc("PUT /api/bots/{id}", s.handleUpdateBot)
+	mux.HandleFunc("POST /api/bots/{id}/start", s.handleStartBot)
+	mux.HandleFunc("POST /api/bots/{id}/stop", s.handleStopBot)
+	mux.HandleFunc("GET /api/bots/{id}/status", s.handleBotStatus)
 	mux.HandleFunc("GET /api/keepers/summary", s.handleKeeperSummary)
 	mux.HandleFunc("GET /api/keepers/liquidated", s.handleKeeperLiquidations)
 	// 只读行情（Stage 3）：与交易链路完全隔离，不写入任何账本或链上状态。
