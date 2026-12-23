@@ -22,13 +22,14 @@ import (
 // 注意：它与 bot_configs 表里的 enabled 配置位是两回事——
 // enabled 决定"允许不允许下单"，Running 决定"进程是否真的在跑"。
 type BotRuntimeStatus struct {
-	BotID     string   `json:"bot_id"`
-	Running   bool     `json:"running"`
-	PID       int      `json:"pid,omitempty"`
-	StartedAt string   `json:"started_at,omitempty"`
-	Mode      string   `json:"mode,omitempty"`
-	Logs      []string `json:"logs,omitempty"`
-	LastError string   `json:"last_error,omitempty"`
+	BotID       string   `json:"bot_id"`
+	Running     bool     `json:"running"`
+	PID         int      `json:"pid,omitempty"`
+	StartedAt   string   `json:"started_at,omitempty"`
+	Mode        string   `json:"mode,omitempty"`
+	Logs        []string `json:"logs,omitempty"`
+	ResetStates int      `json:"reset_states,omitempty"`
+	LastError   string   `json:"last_error,omitempty"`
 }
 
 type logRing struct {
@@ -150,7 +151,15 @@ func (m *BotProcessManager) Status(botID string) BotRuntimeStatus {
 	return m.botStatusOrStop(botID)
 }
 
-// Start 启动 Bot 子进程（幂等：已在运行则直接返回当前状态）。
+// Start 启动 Bot 子进程。语义是「重启」而非幂等返回：
+//   - 若已有实例在跑，先结束它（同一 Bot 不能有两个实例争同一把 flock）；
+//   - 清掉该 Bot 的 trigger-state-*.json 终态票据，让新进程从 IDLE 重新武装；
+//   - 再拉起新进程。
+//
+// 这样前端/AI 只需要一个「启动」动作，就能让已经成交过（SUBMITTED/COMPLETED）的
+// Bot 再跑一轮，不必让用户手动删状态文件。
+//
+// 代价：清票据会跳过 reconcile 对在途订单的追踪，残留挂单也不会自动撤销。
 func (m *BotProcessManager) Start(botID string) (BotRuntimeStatus, error) {
 	botID = strings.ToUpper(strings.TrimSpace(botID))
 	if _, ok := service.BotIDSet[botID]; !ok {
@@ -159,11 +168,10 @@ func (m *BotProcessManager) Start(botID string) (BotRuntimeStatus, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if bp, ok := m.bots[botID]; ok {
-		if bp.isAlive() {
-			return bp.status(botID, m.mode), nil
-		}
+		terminate(bp)
 		delete(m.bots, botID)
 	}
+	cleared := m.clearTriggerStates(botID)
 	cfgRel := filepath.Join("config", ".env.bot-"+strings.ToLower(botID))
 	if _, err := os.Stat(filepath.Join(m.botsDir, cfgRel)); err != nil {
 		return BotRuntimeStatus{}, fmt.Errorf("bot config not found: %s", filepath.Join(m.botsDir, cfgRel))
@@ -200,7 +208,9 @@ func (m *BotProcessManager) Start(botID string) (BotRuntimeStatus, error) {
 		close(bp.waitCh)
 	}()
 	m.bots[botID] = bp
-	return bp.status(botID, m.mode), nil
+	st := bp.status(botID, m.mode)
+	st.ResetStates = cleared
+	return st, nil
 }
 
 // Stop 终止 Bot 子进程并清理状态。
@@ -218,16 +228,7 @@ func (m *BotProcessManager) Stop(botID string) (BotRuntimeStatus, error) {
 	if !ok {
 		return BotRuntimeStatus{BotID: botID, Running: false, Mode: m.mode}, nil
 	}
-	if bp.isAlive() && bp.cmd.Process != nil {
-		// 先对进程组发 SIGTERM，宽限后 SIGKILL。
-		_ = syscall.Kill(-bp.cmd.Process.Pid, syscall.SIGTERM)
-		select {
-		case <-bp.waitCh:
-		case <-time.After(3 * time.Second):
-			_ = syscall.Kill(-bp.cmd.Process.Pid, syscall.SIGKILL)
-			<-bp.waitCh
-		}
-	}
+	terminate(bp)
 	return BotRuntimeStatus{BotID: botID, Running: false, Mode: m.mode, Logs: bp.logs.snapshot()}, nil
 }
 
@@ -299,3 +300,35 @@ func (s *Server) handleBotStatus(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(st)
 }
 
+// terminate 结束一个 Bot 子进程：先对进程组发 SIGTERM，宽限 3 秒后 SIGKILL。
+// 幂等：进程已退出时直接返回。
+func terminate(bp *botProcess) {
+	if bp == nil || !bp.isAlive() || bp.cmd == nil || bp.cmd.Process == nil {
+		return
+	}
+	_ = syscall.Kill(-bp.cmd.Process.Pid, syscall.SIGTERM)
+	select {
+	case <-bp.waitCh:
+	case <-time.After(3 * time.Second):
+		_ = syscall.Kill(-bp.cmd.Process.Pid, syscall.SIGKILL)
+		<-bp.waitCh
+	}
+}
+
+// clearTriggerStates 删除该 Bot 的触发状态票据，返回删除的文件数。
+// 触发单一旦进入 SUBMITTED/COMPLETED/FAILED 即为终态，进程重启也不会再武装；
+// 启动前清掉票据，等价于把该 Bot 重置回 IDLE。
+func (m *BotProcessManager) clearTriggerStates(botID string) int {
+	pattern := filepath.Join(m.botsDir, "logs", "trigger-state-"+strings.ToLower(botID)+"-*.json")
+	paths, err := filepath.Glob(pattern)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, path := range paths {
+		if err := os.Remove(path); err == nil {
+			n++
+		}
+	}
+	return n
+}
